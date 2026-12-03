@@ -1541,10 +1541,15 @@ class Cosmology(BaseCosmoParams):
             raise CosmologyInputError('w(a -> 0) = w0_fld + wa_fld > 1 / 3 (found {:.2f}),\
                                        violates radiation domination at early time'.format(value))
 
-        value = params['w0_fld'] + params['wa_fld']
-        value = exception_or_nan(value, value >= 1. / 3., error)
-        for name in ['w0_fld', 'wa_fld']:
-            params[name] = jnp.where(jnp.isnan(value), jnp.nan, params[name])
+        # isitide thawing models (dark_energy_model 'IDEModel{1-4}thaw') have no wa: w(a) is built from
+        # w0, wp and wb, with w -> -1 at early times for any w0, and isitide ignores wa_fld. The w0 + wa
+        # limit below is a w0wa-parametrisation condition that does not apply to them; their physical
+        # limits are enforced by isitide itself.
+        if not str(params.get('dark_energy_model', '')).endswith('thaw'):
+            value = params['w0_fld'] + params['wa_fld']
+            value = exception_or_nan(value, value >= 1. / 3., error)
+            for name in ['w0_fld', 'wa_fld']:
+                params[name] = jnp.where(jnp.isnan(value), jnp.nan, params[name])
 
         params['use_ppf'] = bool(params.get('use_ppf', True))
 
