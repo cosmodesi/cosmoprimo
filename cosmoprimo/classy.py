@@ -1,5 +1,7 @@
 """Cosmological calculation with the Boltzmann code CLASS."""
 
+import warnings
+
 import numpy as np
 from pyclass import base
 
@@ -65,6 +67,10 @@ class ClassEngine(BaseEngine):
                 params['non_linear'] = 'hmcode'
                 if get_class_version() >= (3, 3):  # hmcode_version does not exist (unread) in CLASS < 3.3
                     params.setdefault('hmcode_version', hmcode_versions[non_linear])
+                elif hmcode_versions[non_linear] != '2016':  # CLASS < 3.3 runs HMcode2016 whatever is asked
+                    warnings.warn(f'non_linear={non_linear!r} with engine \'class\': pyclass wraps CLASS {".".join(map(str, get_class_version()))}, '
+                                  'which has no hmcode_version -- CLASS\'s own non-linear power (that of the lensed C_ell and C_L^pp) is HMcode2016, '
+                                  'not HMcode2020 (C_L^pp 0.1-0.4% apart at L < 800); CLASS >= 3.3 is needed')
                 params.setdefault('hmcode_min_k_max', k_max_mpc)
             elif non_linear in ['halofit']:
                 params['non_linear'] = 'halofit'
