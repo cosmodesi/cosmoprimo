@@ -55,6 +55,9 @@ rather than silently returning the fiducial; ``bb`` comes back as zeros; and the
 DESI fiducial with 0.06 eV).
 """
 
+import functools
+
+import jax
 import numpy as np
 
 from cosmoprimo.cosmology import BaseEngine, BaseSection, DefaultBackground
@@ -80,7 +83,15 @@ _LCDM_ONLY = ('m_ncdm', 'w0_fld', 'wa_fld', 'Omega_k', 'N_eff')
 #: The ACE network's outputs, in the order it returns them -- ``rs_drag`` in Mpc.
 _ACE_OUTPUTS = ('sigma8', 'sigma8_z', 'rs_drag', 'H_z', 'r_z', 'D_z', 'f_z')
 
+@functools.lru_cache(maxsize=None)
 def _load(kind, name):
+    # Loaded once per network, shared by every engine instance (a cosmology clone makes a new one), and eagerly even when first asked
+    # for inside a jitted function: jaxace's weight validation converts the weights to numpy, which fails on traced arrays.
+    with jax.ensure_compile_time_eval():
+        return _load_eager(kind, name)
+
+
+def _load_eager(kind, name):
     if kind == 'jaxace':
         import jaxace
 
@@ -243,7 +254,7 @@ class Fourier(BaseSection):
             of = of[0] if len(set(of)) == 1 else '_'.join(of)
         z = np.linspace(0., 3., 30)
         k, pk = self._pk(of, z)
-        return PowerSpectrumInterpolator2D(np.asarray(k), z, np.asarray(pk).T, **kwargs)
+        return PowerSpectrumInterpolator2D(self._np.asarray(k), z, self._np.asarray(pk).T, **kwargs)
 
     def pk_kz(self, k, z, of='delta_m', **kwargs):
         return self.pk_interpolator(of=of, **kwargs)(k, z)
