@@ -444,8 +444,12 @@ def resample_dilated(k, column, query):
     k = jax.lax.stop_gradient(jnp.asarray(k))
     column = jnp.asarray(column)
     query = jnp.asarray(query)
-    lnk, lnq = jnp.log(k), jnp.log(jnp.abs(query))
+    lnk = jnp.log(k)
     out = interpax.interp1d(jnp.clip(query, k[0], k[-1]), k, column, method='cubic')
+    # ``column`` may carry trailing axes (several columns on the same grid, resampled in one call: linear in them, so the same as one
+    # call per column); the query then broadcasts against them
+    query = jnp.reshape(query, query.shape + (1,) * (column.ndim - 1))
+    lnq = jnp.log(jnp.abs(query))
 
     def tail(edge, inner, lnedge, lninner):
         return edge + (edge - inner) / (lnedge - lninner) * (lnq - lnedge)

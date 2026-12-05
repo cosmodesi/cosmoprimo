@@ -691,7 +691,11 @@ class Emulator(object):
         values = xnp.stack([xnp.asarray(training[name]) for name in self.params])
         # an output fitted in coordinates of its own (:meth:`output_coordinates`) is evaluated in
         # them; the map is cached by parameter tuple, since sections sharing a basis share the work
-        coordinates, predicted = {}, {}
+        # phi(x) shared by the engines with the same basis at the same point: one output per engine, and an emulator of many tables
+        # (e.g. the LPT pt's 26 q-functions) re-evaluated the same tensor basis for each -- measured, 25 copies of it in a traced
+        # C_ell^kg pipeline, the larger part of a 210 s compilation
+        from .engines import LinearBasisEngine
+        coordinates, predicted, phis = {}, {}, {}
         for name, (engine, shape, fit_params) in self._engines.items():
             if fit_params is None:
                 point = values
@@ -703,7 +707,13 @@ class Emulator(object):
                     coordinates[key] = xnp.stack([xnp.asarray(mapped[param])
                                                   for param in fit_params])
                 point = coordinates[key]
-            predicted[name] = xnp.reshape(engine.predict(point), shape)
+            if isinstance(engine, LinearBasisEngine) and engine.coefficients is not None:
+                shared = (None if fit_params is None else tuple(fit_params), engine.basis_key())
+                if shared not in phis:
+                    phis[shared] = engine.basis_values(point)
+                predicted[name] = xnp.reshape(engine.predict(point, basis_values=phis[shared]), shape)
+            else:
+                predicted[name] = xnp.reshape(engine.predict(point), shape)
         # `transform` saw training parameters at fit time, so its inverse must see them too
         return self.inverse_transform(predicted, training)
 

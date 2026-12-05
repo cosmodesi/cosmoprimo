@@ -82,7 +82,9 @@ class HMcode2020(object):
             acceleration = -(self.Omega0_m * a**-3 + self.Omega0_de * (1. + 3. * w_fld) * rho_fld) / 2.
             return jnp.stack([state[1], 1.5 * self.Omega_m(z) * state[0] / a**2 - (2. + acceleration / self.efunc(z)**2) * state[1] / a])
 
-        self._growth_table = odeint(derivatives, initial, a_grid, method='rk4')[:, 0]
+        # linear in the state: the RK4 steps in parallel (products of step matrices), not one after the other: on GPU, a scan's steps are
+        # bound by launch latency (7.8 of the 11.3 ms of FastHMcode-like grids, 300 steps, batch of 16)
+        self._growth_table = odeint(derivatives, initial, a_grid, method='rk4', linear=True)[:, 0]
         self._growth_today = self._growth_table[-1]
         # accumulated growth G(a) = int_0^a D / a' da': early part, D / a -> 1, a rectangle of height D(a_initial) / a_initial
         # over [0, a_initial]; then trapezoids
@@ -291,7 +293,7 @@ class HMcode2020(object):
         weights_velocity = simpson_weights(k_velocity.size, self._log_k_velocity[1] - self._log_k_velocity[0]) / k_velocity**2
 
         # haloes: Lagrangian and formation (0.01 M) radii
-        radius_all = np.concatenate([radius, radius * 0.01**(1. / 3.)])
+        radius_all = jnp.concatenate([radius, radius * 0.01**(1. / 3.)])  # jnp: the radii follow Omega_m, traced under jax
         if self._use_sigma_fft:
             # sigma(R) at every radius from one FFT correlation of the tabulated Delta^2 with the quadrature weights:
             # on a ln k grid of the step of ln(kR), Delta^2(kR / R) is the table shifted by an amount set by R alone

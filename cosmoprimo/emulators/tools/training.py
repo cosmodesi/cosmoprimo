@@ -181,9 +181,15 @@ class TrainingSet(object):
         return {tuple(np.round(row, 12)) for row in keys}
 
     def _save(self):
+        # Written aside, then renamed: under MPI the other ranks read the checkpoint in _load while
+        # rank 0 may be writing it, and a read of a half-written zip raised BadZipFile on one rank,
+        # leaving the others blocked in the next collective until the allocation ran out.
         if self.checkpoint:
-            np.savez(self.checkpoint, nodes=np.array(self.keys),
-                     **{name: np.array(value) for name, value in self.values.items()})
+            partial = f'{self.checkpoint}.partial'
+            with open(partial, 'wb') as file:
+                np.savez(file, nodes=np.array(self.keys),
+                         **{name: np.array(value) for name, value in self.values.items()})
+            os.replace(partial, self.checkpoint)
 
     @property
     def done(self):
@@ -247,7 +253,7 @@ class TrainingSet(object):
                 saved_at, saved_time = self.done, time.time()
                 self.logger.info(f'{self.done}/{len(self.nodes)} nodes')
 
-        if rank == 0:
+        if rank == 0 and index:  # nothing evaluated, nothing to write
             self._save()
         if rank == 0:
             self.logger.info(f'training {"complete" if self.complete else "partial"} '
