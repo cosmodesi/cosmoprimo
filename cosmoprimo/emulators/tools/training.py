@@ -78,8 +78,10 @@ class TrainingSet(object):
     fixed : dict, default=None
         Parameters held at a reference value during sampling -- in particular those a scaling
         removes from the grid, which the calculator still needs a value for.
-    checkpoint : str, default=None
-        ``.npz`` path; resumption reads it and skips finished nodes.
+    checkpoint : str or list, default=None
+        ``.npz`` path; resumption reads it and skips finished nodes. A list, for a target feeding several emulators (a joint
+        training, see :meth:`~.emulate.Emulator.train`): the outputs named ``'{index}:{name}'`` are checkpointed in the index-th
+        path as ``name``, so each emulator keeps its own file; a node is finished when every file holds it.
     chunk : str, float, default=None
         Wall-clock budget for one run, e.g. ``'30min'``. The training stops cleanly and reports
         ``partial``; rerun to continue.
@@ -112,6 +114,15 @@ class TrainingSet(object):
         self._output_template = {}
 
     # ── state ──────────────────────────────────────────────────────────────────
+    def _checkpoints(self):
+        """``[(path, prefix)]``: each checkpoint file and the prefix of the outputs it holds -- all of them (``''``) for a single
+        path, the ``'{index}:'`` ones for the index-th of a list."""
+        if not self.checkpoint:
+            return []
+        if isinstance(self.checkpoint, (list, tuple)):
+            return [(str(path), f'{index}:') for index, path in enumerate(self.checkpoint)]
+        return [(str(self.checkpoint), '')]
+
     def _load(self):
         """Evaluations from the checkpoint, restricted to nodes this run actually wants.
 
@@ -125,35 +136,41 @@ class TrainingSet(object):
 
         So the stored rows are filtered to the current set. What does not belong is dropped, not
         carried: it is another design's evaluation, and the only thing it could do here is get
-        fitted.
+        fitted. With several files (a joint training), only the nodes every file holds are kept: the
+        others are evaluated again, for all.
         """
-        if not (self.checkpoint and os.path.exists(self.checkpoint)):
+        checkpoints = self._checkpoints()
+        if not checkpoints or not all(os.path.exists(path) for path, _ in checkpoints):
             return set()
-        stored = dict(np.load(self.checkpoint, allow_pickle=True))
         wanted = {tuple(np.round(row, 12)) for row in self.nodes}
-        keep = [index for index, row in enumerate(stored['nodes'])
-                if tuple(np.round(row, 12)) in wanted]
-        dropped = len(stored['nodes']) - len(keep)
+        stored = [dict(np.load(path, allow_pickle=True)) for path, _ in checkpoints]
+        # rounded node -> its row in each file, in the first file's order
+        rows = [{tuple(np.round(row, 12)): index for index, row in enumerate(data['nodes'])} for data in stored]
+        dropped = len(rows[0]) - len(wanted.intersection(rows[0]))
         if dropped:
-            self.logger.info(f'checkpoint holds {len(stored["nodes"])} nodes for a set of '
+            self.logger.info(f'checkpoint holds {len(rows[0])} nodes for a set of '
                              f'{len(self.nodes)}; {dropped} belong to another design and are '
-                             f'ignored (delete {os.path.basename(self.checkpoint)} to retrain '
+                             f'ignored (delete {os.path.basename(checkpoints[0][0])} to retrain '
                              f'from scratch)')
-        self.keys = [tuple(stored['nodes'][index]) for index in keep]
-        self.values = {name: [stored[name][index] for index in keep]
-                       for name in stored if name != 'nodes'}
-        return {tuple(np.round(row, 12)) for row in self.keys}
+        finished = [node for node in rows[0] if node in wanted and all(node in other for other in rows[1:])]
+        self.keys = [tuple(stored[0]['nodes'][rows[0][node]]) for node in finished]
+        self.values = {}
+        for data, file_rows, (_, prefix) in zip(stored, rows, checkpoints):
+            for name in data:
+                if name != 'nodes':
+                    self.values[f'{prefix}{name}'] = [data[name][file_rows[node]] for node in finished]
+        return set(finished)
 
     def _save(self):
         # Written aside, then renamed: under MPI the other ranks read the checkpoint in _load while
         # rank 0 may be writing it, and a read of a half-written zip raised BadZipFile on one rank,
         # leaving the others blocked in the next collective until the allocation ran out.
-        if self.checkpoint:
-            partial = f'{self.checkpoint}.partial'
+        for path, prefix in self._checkpoints():
+            partial = f'{path}.partial'
             with open(partial, 'wb') as file:
                 np.savez(file, nodes=np.array(self.keys),
-                         **{name: np.array(value) for name, value in self.values.items()})
-            os.replace(partial, self.checkpoint)
+                         **{name[len(prefix):]: np.array(value) for name, value in self.values.items() if name.startswith(prefix)})
+            os.replace(partial, path)
 
     @property
     def done(self):
@@ -184,7 +201,7 @@ class TrainingSet(object):
             # emulator's cache filename rather than chosen, so it is not obvious from the outside
             # -- and it is what to delete when a run should start over.
             self.logger.info(f'{len(todo)}/{len(self.nodes)} nodes to evaluate; '
-                             + (f'checkpointing to {self.checkpoint}' if self.checkpoint
+                             + (f'checkpointing to {", ".join(path for path, _ in self._checkpoints())}' if self.checkpoint
                                 else 'no checkpoint (nothing is resumable)'))
         started, index = time.time(), 0
 

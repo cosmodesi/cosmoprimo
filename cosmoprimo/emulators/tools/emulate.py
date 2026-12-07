@@ -299,33 +299,64 @@ class Emulator(object):
         fitted from the same node set, so a lower budget uses a nested subset of it, while a
         higher one would need evaluations that were never made. Use it when one output is much
         smoother than the rest and does not deserve the same number of terms.
+
+        Called on a list, ``Emulator.train([emulator1, emulator2, ...], ...)``, it trains the emulators jointly: their targets are
+        evaluated together at each node, through :meth:`_joint_target`, which a subclass overrides to share what they compute in common
+        (desilike evaluates them in one graph, where their cosmology runs once per node), and each emulator then fits its own outputs.
+        They must be of one class and draw the same nodes (the same engine, box and options), which is checked. ``checkpoint`` is then a
+        list, one path per emulator, each holding its emulator's outputs. Returns the list.
         """
+        emulators = list(self) if isinstance(self, (list, tuple)) else [self]
+        joint = isinstance(self, (list, tuple))
+        if not emulators:
+            raise ValueError('no emulator to train')
         per_output = dict(per_output or {})
-        if engine is not None:
-            self.engine_name = engine
-        built = self._engine(budget=budget, **kwargs)
+        first = emulators[0]
+        builts = []
+        for index, emulator in enumerate(emulators):
+            if type(emulator) is not type(first):
+                raise ValueError(f'jointly trained emulators must be of one class; #{index} is {type(emulator).__name__}, '
+                                 f'#0 {type(first).__name__}')
+            if engine is not None:
+                emulator.engine_name = engine
+            builts.append(emulator._engine(budget=budget, **kwargs))
+        built = builts[0]
         nodes = built.nodes()
+        # a parameter handled exactly leaves the grid, but the calculator still needs a value for
+        # it: hold it at the space centre while sampling, and let `transform` take it out
+        fixed = {name: first.training.center[name] for name in first.exact_params}
+        for index, (emulator, emulator_built) in enumerate(zip(emulators[1:], builts[1:]), start=1):
+            emulator_nodes = emulator_built.nodes()
+            emulator_fixed = {name: emulator.training.center[name] for name in emulator.exact_params}
+            if (emulator.params != first.params or emulator_nodes.shape != nodes.shape or not np.array_equal(emulator_nodes, nodes)
+                    or emulator_fixed.keys() != fixed.keys() or any(not np.array_equal(emulator_fixed[name], fixed[name]) for name in fixed)):
+                raise ValueError(f'jointly trained emulators must draw the same nodes: #{index} ({type(emulator).__name__}) expands '
+                                 f'{emulator.params} on {len(emulator_nodes)} nodes, holding {emulator_fixed}; #0 expands {first.params} '
+                                 f'on {len(nodes)}, holding {fixed}')
         whitened = getattr(built, 'whitened', False)
-        self.logger.info(f'training on {len(nodes)} nodes over {len(self.params)} parameters'
-                         + (f' (whitened, condition number {built.condition_number():.1f})'
-                            if whitened else '')
-                         + f'; {len(self.exact_params)} handled exactly')
+        first.logger.info(f'training on {len(nodes)} nodes over {len(first.params)} parameters'
+                          + (f' (whitened, condition number {built.condition_number():.1f})'
+                             if whitened else '')
+                          + f'; {len(first.exact_params)} handled exactly'
+                          + (f'; jointly for {len(emulators)} emulators' if joint else ''))
         # The node box in physical parameters. Cheap, and it makes a whole class of bug
         # visible at a glance: a declared transform that never reaches the engine, or is
         # not inverted on the way out, hands the calculator the expansion variable and
         # the nodes silently land outside the region the box describes.
         expansions = {name: spec for name, spec in getattr(built, 'transforms', {}).items() if spec}
-        self.logger.info(
+        first.logger.info(
             'node box: ' + ', '.join(
                 f'{name} [{nodes[:, index].min():.5g}, {nodes[:, index].max():.5g}]'
                 for index, name in enumerate(built.params))
             + (f'; expansion variables {expansions}' if expansions else ''))
 
-        # a parameter handled exactly leaves the grid, but the calculator still needs a value for
-        # it: hold it at the space centre while sampling, and let `transform` take it out
-        centers = self.training.center
-        fixed = {name: centers[name] for name in self.exact_params}
-        training = TrainingSet(self._evaluate_target, nodes, self.params, fixed=fixed,
+        if joint:
+            if checkpoint is not None and (isinstance(checkpoint, (str, bytes)) or len(checkpoint) != len(emulators)):
+                raise ValueError(f'a joint training takes one checkpoint per emulator, a list of {len(emulators)} paths; got {checkpoint!r}')
+            target = type(first)._joint_target(emulators)
+        else:
+            target = first._evaluate_target
+        training = TrainingSet(target, nodes, first.params, fixed=fixed,
                                checkpoint=checkpoint, chunk=chunk, batch_size=batch_size,
                                mpicomm=mpicomm,
                                # An interpolating engine cannot absorb a hole on its own -- but it
@@ -338,79 +369,100 @@ class Emulator(object):
             raise RuntimeError(f'training incomplete ({training.done}/{len(nodes)}); rerun to '
                                f'continue -- the checkpoint holds what is done')
 
-        # transform after collection, node by node: the checkpoint holds physical outputs, so
-        # changing what is divided out costs a refit, not another run of the Boltzmann code
-        inputs, outputs = training.inputs(), training.outputs()
-        transformed = {}
-        for index, row in enumerate(inputs):
-            params = {**fixed, **dict(zip(self.params, row))}
-            values = self.transform({name: value[index] for name, value in outputs.items()},
-                                    params)
-            for name, value in values.items():
-                transformed.setdefault(name, []).append(np.asarray(value))
+        all_inputs = training.inputs()
+        for index, emulator in enumerate(emulators):
+            # a joint target names each emulator's outputs '{index}:{name}' (see `_joint_target`)
+            prefix = f'{index}:' if joint else ''
+            # One emulator's outputs stacked at a time, and taken out of the training set as they are: every rank holds the whole
+            # training set, and stacking it all at once doubled it (measured, 2026-12-06: ten LPT tables of 2400 nodes, 9 GB per rank,
+            # OOM-killed at 32 ranks on a 512 GB node).
+            outputs = {name[len(prefix):]: np.array(training.values.pop(name)) for name in list(training.values) if name.startswith(prefix)}
+            inputs = all_inputs
+            # transform after collection, node by node: the checkpoint holds physical outputs, so
+            # changing what is divided out costs a refit, not another run of the Boltzmann code
+            transformed = {}
+            for row_index, row in enumerate(inputs):
+                params = {**fixed, **dict(zip(emulator.params, row))}
+                values = emulator.transform({name: value[row_index] for name, value in outputs.items()},
+                                            params)
+                for name, value in values.items():
+                    transformed.setdefault(name, []).append(np.asarray(value))
 
-        prefixes = {name.split('.', 1)[0] for name in transformed}
-        unknown = [name for name in per_output
-                   if name not in transformed and name not in prefixes]
-        if unknown:
-            raise ValueError(f'per_output names {unknown} are not outputs; '
-                             f'have {sorted(transformed)}')
+            prefixes = {name.split('.', 1)[0] for name in transformed}
+            unknown = [name for name in per_output
+                       if name not in transformed and name not in prefixes]
+            if unknown:
+                raise ValueError(f'per_output names {unknown} are not outputs; '
+                                 f'have {sorted(transformed)}')
 
-        if (not built.requires_all_nodes) or drop_non_finite:
-            # A regression engine can be fitted on the survivors; an interpolating one never
-            # reaches here, because TrainingSet refuses the node outright. Loud, and bounded: a box
-            # that loses a large share of its nodes is a box in the wrong place, and a fit over
-            # what is left would be extrapolating into the hole rather than covering it.
-            finite = np.ones(len(inputs), dtype='?')
-            for values in transformed.values():
-                stacked = np.asarray(values).reshape(len(values), -1)
-                finite &= np.isfinite(stacked).all(axis=1)
-            lost = int((~finite).sum())
-            if lost:
-                fraction = lost / len(finite)
-                self.logger.info(f'dropping {lost}/{len(finite)} nodes ({fraction:.1%}) whose '
-                                 f'outputs were non-finite; fitting on the rest')
-                if fraction > max_non_finite:
-                    raise NodeEvaluationError(
-                        f'{lost}/{len(finite)} nodes ({fraction:.1%}) returned non-finite '
-                        f'values, above max_non_finite={max_non_finite:.1%}. The box covers a '
-                        f'region the calculator cannot evaluate; move or shrink it rather than '
-                        f'fitting around the hole.')
-                inputs = np.asarray(inputs)[finite]
-                transformed = {name: [value for value, keep in zip(values, finite) if keep]
-                               for name, values in transformed.items()}
+            if (not built.requires_all_nodes) or drop_non_finite:
+                # A regression engine can be fitted on the survivors; an interpolating one never
+                # reaches here, because TrainingSet refuses the node outright. Loud, and bounded: a box
+                # that loses a large share of its nodes is a box in the wrong place, and a fit over
+                # what is left would be extrapolating into the hole rather than covering it.
+                finite = np.ones(len(inputs), dtype='?')
+                for values in transformed.values():
+                    stacked = np.asarray(values).reshape(len(values), -1)
+                    finite &= np.isfinite(stacked).all(axis=1)
+                lost = int((~finite).sum())
+                if lost:
+                    fraction = lost / len(finite)
+                    emulator.logger.info(f'dropping {lost}/{len(finite)} nodes ({fraction:.1%}) whose '
+                                         f'outputs were non-finite; fitting on the rest')
+                    if fraction > max_non_finite:
+                        raise NodeEvaluationError(
+                            f'{lost}/{len(finite)} nodes ({fraction:.1%}) returned non-finite '
+                            f'values, above max_non_finite={max_non_finite:.1%}. The box covers a '
+                            f'region the calculator cannot evaluate; move or shrink it rather than '
+                            f'fitting around the hole.')
+                    inputs = np.asarray(inputs)[finite]
+                    transformed = {name: [value for value, keep in zip(values, finite) if keep]
+                                   for name, values in transformed.items()}
 
-        # one engine per output, all sharing the node set -- and, unless `output_coordinates`
-        # says otherwise, the coordinates too
-        self._engines = {}
-        rows = [{**fixed, **dict(zip(self.params, row))} for row in inputs]
-        coordinates = {}      # cached by parameter tuple: several outputs share one basis
-        for name, values in transformed.items():
-            values = np.asarray(values)
-            options = {'budget': budget, **kwargs,
-                       **per_output.get(name, per_output.get(name.split('.', 1)[0], {}))}
-            own = self.output_coordinates(name)
-            if own is None:
-                fit_params, fit_inputs = None, inputs
-            else:
-                space, fit_params, to_training = own
-                fit_params = list(fit_params)
-                key = tuple(fit_params)
-                if key not in coordinates:
-                    mapped = [dict(to_training(row)) for row in rows]
-                    coordinates[key] = np.array([[point[param] for param in fit_params]
-                                                 for point in mapped])
-                fit_inputs = coordinates[key]
-                options = {**options, 'space': space, 'params': fit_params}
-            fit = self._engine(**options)
-            fit.fit(fit_inputs, values.reshape(len(values), -1), method=method,
-                    basis_budget=basis_budget) \
-                if fit.name == 'chebyshev' else fit.fit(fit_inputs,
-                                                        values.reshape(len(values), -1))
-            self._engines[name] = (fit, values.shape[1:], fit_params)
-        if not self._engines:
-            raise RuntimeError('the target returned no outputs, so there is nothing to fit')
-        return self
+            # one engine per output, all sharing the node set -- and, unless `output_coordinates`
+            # says otherwise, the coordinates too
+            emulator._engines = {}
+            rows = [{**fixed, **dict(zip(emulator.params, row))} for row in inputs]
+            coordinates = {}      # cached by parameter tuple: several outputs share one basis
+            for name, values in transformed.items():
+                values = np.asarray(values)
+                options = {'budget': budget, **kwargs,
+                           **per_output.get(name, per_output.get(name.split('.', 1)[0], {}))}
+                own = emulator.output_coordinates(name)
+                if own is None:
+                    fit_params, fit_inputs = None, inputs
+                else:
+                    space, fit_params, to_training = own
+                    fit_params = list(fit_params)
+                    key = tuple(fit_params)
+                    if key not in coordinates:
+                        mapped = [dict(to_training(row)) for row in rows]
+                        coordinates[key] = np.array([[point[param] for param in fit_params]
+                                                     for point in mapped])
+                    fit_inputs = coordinates[key]
+                    options = {**options, 'space': space, 'params': fit_params}
+                fit = emulator._engine(**options)
+                fit.fit(fit_inputs, values.reshape(len(values), -1), method=method,
+                        basis_budget=basis_budget) \
+                    if fit.name == 'chebyshev' else fit.fit(fit_inputs,
+                                                            values.reshape(len(values), -1))
+                emulator._engines[name] = (fit, values.shape[1:], fit_params)
+            if not emulator._engines:
+                raise RuntimeError('the target returned no outputs, so there is nothing to fit')
+        return emulators if joint else self
+
+    @classmethod
+    def _joint_target(cls, emulators):
+        """``target(params) -> dict`` evaluating every emulator of a joint training (see :meth:`train`) at a node, each output named
+        ``'{index}:{name}'``, the index being the emulator's in *emulators*.
+
+        Each target in turn by default, which shares nothing: override it to compute once what the targets have in common.
+        """
+        def target(params):
+            return {f'{index}:{name}': value for index, emulator in enumerate(emulators)
+                    for name, value in emulator._evaluate_target(params).items()}
+
+        return target
 
     # ── use ───────────────────────────────────────────────────────────────────
     # ── constraints ───────────────────────────────────────────────────────────
