@@ -242,6 +242,97 @@ def fourier_analytic_scales(z, cosmo, nsteps=200, nodes=48):
             'D': growth, 'f': growth_prime / growth}
 
 
+def age_analytic(cosmo, nodes=64):
+    r"""Age of the Universe today, in Gyr, of the same w0waCDM background as :func:`fourier_analytic_scales`.
+
+    A preconditioner for the age, as :func:`fourier_analytic_scales` is for the distances: it carries the dependence on
+    :math:`1 / H_0`, the density fractions and :math:`(w_0, w_a)` exactly, so that the Boltzmann code's correction to it is what
+    is left to interpolate. Massive neutrinos count as matter, as there.
+
+    :math:`H_0 t_0 = \int_0^1 da / (a E(a))`, integrated in :math:`x = \sqrt{a}`, :math:`2 \int_0^1 dx / (x E(x^2))`: the
+    integrand goes as :math:`x^3` in radiation domination and :math:`x^2` in matter domination, so Gauss-Legendre needs no
+    special treatment of :math:`a \to 0`.
+
+    Parameters
+    ----------
+    cosmo : Cosmology
+        Read for its z = 0 density parameters and ``h`` only; no background is constructed.
+    nodes : int, default=64
+        Gauss-Legendre nodes in :math:`x`.
+    """
+    def total(name):
+        return jnp.sum(jnp.atleast_1d(jnp.asarray(cosmo[name])))
+
+    omega_m = total('Omega_cdm') + total('Omega_b') + total('Omega_ncdm')
+    omega_r = total('Omega_g') + total('Omega_ur')
+    omega_k, omega_de = total('Omega_k'), total('Omega_de')
+    w0, wa = total('w0_fld'), total('wa_fld')
+
+    def densities(redshift):
+        opz = 1. + redshift
+        dark = opz**(3. * (1. + w0 + wa)) * jnp.exp(-3. * wa * redshift / opz)
+        return omega_m * opz**3 + omega_r * opz**4 + omega_k * opz**2 + omega_de * dark
+
+    gauss_nodes, gauss_weights = np.polynomial.legendre.leggauss(nodes)
+    sqrt_scale_factor = 0.5 * (gauss_nodes + 1.)
+    redshift = 1. / sqrt_scale_factor**2 - 1.
+    # E(0) = 1 exactly, as in fourier_analytic_scales
+    efunc = jnp.sqrt(densities(jnp.asarray(redshift)) / densities(0.))
+    integral = jnp.sum(jnp.asarray(gauss_weights) / (jnp.asarray(sqrt_scale_factor) * efunc))
+    hubble_time = constants.c / 1e3 / 100. / constants.gigayear_over_megaparsec  # 1 / (100 km/s/Mpc), in Gyr
+    return integral * hubble_time / total('h')
+
+
+def sigma_r_analytic(radius, cosmo, nk=1024, kmin=1e-4, kmax=1e2):
+    r"""Top-hat :math:`\sigma_R` of the linear Eisenstein & Hu (1998) no-wiggle density spectrum, per unit early-time growth.
+
+    Multiplied by the growth factor of :func:`fourier_analytic_scales` (early-time normalised, :math:`D \sim a`), it is a
+    preconditioner for :math:`\sigma_R(z)`: it carries the amplitude, the tilt, the shape (through :math:`\omega_m`, :math:`\omega_b`)
+    and the dependence on :math:`h` of a radius in Mpc/h, so that what is left to interpolate is the Boltzmann code's correction to a
+    smooth fitting formula (the BAO wiggles, the neutrino suppression). Massive neutrinos count as matter, as in
+    :func:`fourier_analytic_scales`.
+
+    .. math:: \sigma_R^2 = \int \mathrm{d}\ln k \, \frac{4}{25} \left(\frac{k c}{H_0}\right)^4 \frac{T^2(k)}{\Omega_m^2}
+              A_s \left(\frac{k}{k_\mathrm{pivot}}\right)^{n_s - 1} W^2(k R)
+
+    Parameters
+    ----------
+    radius : float, array
+        Radii, in Mpc/h.
+    cosmo : Cosmology
+        Read for its z = 0 parameters only; no section is constructed.
+    nk : int, default=1024
+        Number of wavenumbers, log-spaced between *kmin* and *kmax* (in h/Mpc), of the trapezoid in :math:`\ln k`.
+
+    Returns
+    -------
+    sigma : array
+        Of the shape of *radius*.
+    """
+    def total(name):
+        return jnp.sum(jnp.atleast_1d(jnp.asarray(cosmo[name])))
+
+    h, omega_b = total('h'), total('omega_b')
+    omega_m = omega_b + total('omega_cdm') + total('omega_ncdm')
+    frac_b, theta_cmb = omega_b / omega_m, total('T_cmb') / 2.7
+    # Eisenstein & Hu (1998), eq. 26 to 31, k in 1/Mpc and the sound horizon in Mpc
+    alpha_gamma = 1. - 0.328 * jnp.log(431. * omega_m) * frac_b + 0.38 * jnp.log(22.3 * omega_m) * frac_b**2
+    sound_horizon = eisenstein_hu_scales(cosmo)['rs_drag'] / h
+    k = np.geomspace(kmin, kmax, nk)  # h/Mpc
+    kmpc = k * h
+    gamma_eff = omega_m * (alpha_gamma + (1. - alpha_gamma) / (1. + (0.43 * kmpc * sound_horizon)**4))
+    q = kmpc * theta_cmb**2 / gamma_eff
+    logarithm = jnp.log(2. * np.e + 1.8 * q)
+    transfer = logarithm / (logarithm + (14.2 + 731. / (1. + 62.5 * q)) * q**2)
+    hubble_distance = constants.c / 1e3 / 100.  # c / H0, in Mpc/h
+    power = (4. / 25. * (k * hubble_distance)**4 * transfer**2 / (omega_m / h**2)**2
+             * total('A_s') * (kmpc / total('k_pivot'))**(total('n_s') - 1.))
+    radius = jnp.asarray(radius)
+    x = k * radius[..., None]
+    window = 3. * (jnp.sin(x) - x * jnp.cos(x)) / x**3
+    return jnp.sqrt(jnp.trapezoid(power * window**2, x=np.log(k), axis=-1))
+
+
 #: Speed of light, km/s.
 _CLIGHT = 299792.458
 #: <p>/T for a relativistic Fermi-Dirac gas: sets where the a^-4 -> a^-3 turn happens.
@@ -349,6 +440,15 @@ def solve_theta_analytic(target, omega_b, omega_cdm, limits=(0.2, 2.5), iteratio
 
     The default bracket is wide enough for the whitened box the CMB-only w0waCDM posterior asks
     for, whose corners reach ``h = 1.57``; ``iterations`` keeps the resolution it had.
+
+    Differentiable in *target*, *omega_b*, *omega_cdm* and *kwargs*, by the implicit function
+    theorem: the bisection itself carries no gradient (only its comparisons see the inputs), so
+    one Newton step is taken from its root, with the root and the slope held constant. The step
+    moves the value by less than the bisection's resolution and gives the exact derivative
+    :math:`\\mathrm{d}h = -\\mathrm{d}F / \\partial_h F`. Without it, every quantity the emulator
+    rebuilds from ``h`` in the ``theta_MC_100`` basis (the analytic background divisor, the
+    Eisenstein & Hu sound horizon) had a zero derivative in ``h``: measured on DESI BAO, a JAX
+    d(chi2)/dh of 1e-16 against 3.4 and -7.5 per chain sigma by finite differences.
     """
     def residual(h):
         return 100. * theta_analytic(h, omega_b, omega_cdm, na=na, **kwargs) - target
@@ -360,7 +460,10 @@ def solve_theta_analytic(target, omega_b, omega_cdm, limits=(0.2, 2.5), iteratio
         cond = residual(middle) * flow > 0.
         low = jnp.where(cond, middle, low)
         high = jnp.where(cond, high, middle)
-    return jnp.where(flow * fhigh > 0., jnp.nan, 0.5 * (low + high))
+    root = jax.lax.stop_gradient(0.5 * (low + high))
+    value, slope = jax.jvp(residual, (root,), (jnp.ones_like(root),))
+    root = root - value / jax.lax.stop_gradient(slope)
+    return jnp.where(flow * fhigh > 0., jnp.nan, root)
 
 
 def eisenstein_hu_scales(cosmo):
