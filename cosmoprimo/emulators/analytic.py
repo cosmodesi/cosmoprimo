@@ -78,14 +78,14 @@ def nonzero(values):
 
 
 def fourier_analytic_scales(z, cosmo, nsteps=200, nodes=48):
-    r"""Baseline background scalars ``(invE, DM, D, f)`` at a single redshift.
+    r"""Baseline background scalars ``(invE, DM, D, f)`` at a redshift, or at an array of them.
 
     Named for what they are for: the growth carries a Fourier spectrum's redshift dependence,
     one factor of :math:`D` per density leg and a further :math:`f` per velocity one, and it is
     divided out with them. ``invE`` and ``DM`` come along because they are the same integration,
     and the background sector divides those out in turn.
 
-    Evaluated at the one redshift asked for, nothing tabulated: cosmoprimo's
+    Evaluated at the redshifts asked for, nothing tabulated: cosmoprimo's
     ``DefaultBackground`` would build two C2 cubic splines (banded solves over 201 and 119 knots)
     and read them at a single z, rebuilt on every call because the caller clones a fresh
     cosmology each time -- measured at 81% of this function and 15x its total cost.
@@ -114,8 +114,11 @@ def fourier_analytic_scales(z, cosmo, nsteps=200, nodes=48):
 
     Parameters
     ----------
-    z : float
-        Redshift.  Must be concrete: it sets the (static) integration grids.
+    z : float, array
+        Redshift(s).  Must be concrete: they set the (static) integration grids.  An array is evaluated in one go, each redshift on
+        its own grids (as a call per redshift would be, to round-off), the scalars then of its shape: one call for the thousands of
+        redshifts of a background table, rather than one each (measured 2026-12-09: ~20 ms a call, 8200 redshifts per node of the
+        background sector of the routed cosmology emulator, 70 min for 25 nodes).
     cosmo : Cosmology
         Read for its z = 0 density parameters only; no background is constructed.
     nsteps : int, default=200
@@ -126,8 +129,7 @@ def fourier_analytic_scales(z, cosmo, nsteps=200, nodes=48):
         Both defaults are converged: 200 -> 800 and 48 -> 96 leave every scalar unchanged to the
         digit, so raising them only costs time (15x down to 6.8x).
     """
-    if np.ndim(z) != 0:
-        raise ValueError('z must be a scalar, got shape {}'.format(np.shape(z)))
+    z = np.asarray(z, dtype='f8')
 
     def total(name):
         return jnp.sum(jnp.atleast_1d(jnp.asarray(cosmo[name])))
@@ -153,8 +155,9 @@ def fourier_analytic_scales(z, cosmo, nsteps=200, nodes=48):
 
     gauss_nodes, gauss_weights = np.polynomial.legendre.leggauss(nodes)
     hubble_distance = constants.c / 1e3 / 100.
-    chi = hubble_distance * jnp.sum(jnp.asarray(0.5 * z * gauss_weights)
-                                    / jnp.sqrt(efunc2(jnp.asarray(0.5 * z * (gauss_nodes + 1.)))))
+    # Gauss-Legendre nodes on the last axis, one set per redshift
+    chi = hubble_distance * jnp.sum(jnp.asarray(0.5 * z[..., None] * gauss_weights)
+                                    / jnp.sqrt(efunc2(jnp.asarray(0.5 * z[..., None] * (gauss_nodes + 1.)))), axis=-1)
     curvature = omega_k * (chi / hubble_distance)**2
     distance = chi * (1. + curvature / 6. + curvature**2 / 120. + curvature**3 / 5040.)
 
@@ -175,6 +178,7 @@ def fourier_analytic_scales(z, cosmo, nsteps=200, nodes=48):
     #     -10       Meszaros amplitude, D' = a      6.24e-04   1.23e-03
     #      -8       Meszaros amplitude, local D'    1.74e-04   3.20e-04   <- this one
     eta_start = -8.
+    # steps on the first axis, then the shape of z
     eta = np.linspace(eta_start, -np.log1p(z), nsteps + 1)
     eta_prev, eta_next = eta[:-1], eta[1:]
     step = jnp.asarray(eta_next - eta_prev)
@@ -236,7 +240,8 @@ def fourier_analytic_scales(z, cosmo, nsteps=200, nodes=48):
     coefficient_1, coefficient_2 = coefficients(eta_start)
     index = 0.5 * (coefficient_1 + jnp.sqrt(coefficient_1**2 + 4. * coefficient_2))
     initial = start + 2. / 3. * omega_r / omega_m
-    growth, growth_prime = steps[0] @ jnp.stack([initial, index * initial])
+    solution = steps[0] @ jnp.stack([initial, index * initial])
+    growth, growth_prime = solution[..., 0], solution[..., 1]
 
     return {'invE': 1. / jnp.sqrt(efunc2(z)), 'DM': distance,
             'D': growth, 'f': growth_prime / growth}
