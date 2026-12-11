@@ -212,6 +212,33 @@ def test_exact_params_leave_the_grid_and_stay_exact(options):
     assert np.allclose(outside['pk'], 99. / 2.9 * emu.predict(**OTHER)['pk'], rtol=1e-10)
 
 
+class AllExact(Exact):
+    """Every parameter handled exactly: nothing left to expand."""
+    def select_params(self, names):
+        return []
+
+    def transform(self, values, params):
+        return {name: value / target(params)[name] for name, value in values.items()}
+
+    def inverse_transform(self, values, params):
+        return {name: value * target(params)[name] for name, value in values.items()}
+
+
+@pytest.mark.parametrize('engine', ['chebyshev', 'taylor', 'polynomial'])
+def test_nothing_to_expand_is_one_node_and_exact(engine, tmp_path):
+    """A subclass whose transform divides out the whole dependence (a derived parameter routed by its own exact value) expands
+    nothing: one node, the constant -- under any engine, under jit, and read back from a file."""
+    import jax
+    emu = AllExact(target, space(), engine=engine)
+    assert emu.params == [] and emu.nodes(budget=3).shape == (1, 0)
+    emu.train(budget=3)
+    assert np.allclose(emu.predict(**POINT)['pk'], target(POINT)['pk'], rtol=1e-12)
+    predicted = jax.jit(lambda amplitude: emu.predict(amplitude=amplitude, tilt=0.2)['pk'])(2.9)
+    assert np.allclose(predicted, target(OTHER)['pk'], rtol=1e-12)
+    loaded = Emulator.read(emu.write(str(tmp_path / 'constant.h5')))
+    assert np.allclose(loaded.predict(**OTHER)['pk'], target(OTHER)['pk'], rtol=1e-12)
+
+
 def test_exact_params_cost_no_nodes():
     assert len(Exact(target, space()).nodes(budget=3)) \
         < len(Emulator(target, space()).nodes(budget=3))
