@@ -67,6 +67,14 @@ def _relative_rms(prediction, reference):
     return worst
 
 
+def _stack_params(xnp, values, names):
+    """*values* of *names* stacked along a leading axis; with no names (an emulator whose every parameter is handled exactly), an
+    empty axis with the batch shape of the given values, which the engines read as the constant."""
+    if names:
+        return xnp.stack([xnp.asarray(values[name]) for name in names])
+    return xnp.zeros((0,) + np.broadcast_shapes(*(xnp.shape(value) for value in values.values())))
+
+
 class CoverageError(Exception):
     """A prediction was requested outside the trained box.
 
@@ -144,8 +152,6 @@ class Emulator(object):
         if unknown:
             raise ValueError(f'{type(self).__name__}.select_params returned {unknown}, not in the '
                              f'training space ({names})')
-        if not expanded:
-            raise ValueError(f'{type(self).__name__}.select_params left nothing to expand')
         self.params = expanded
 
     # ── the hooks: override any, ignore the rest ───────────────────────────────
@@ -273,7 +279,9 @@ class Emulator(object):
                              f'{sorted(classes)}')
         # the box, whitening included, comes from the space itself (see :meth:`Space.geometry`):
         # what stays here is only what the space has no say in -- which engine, and how big.
-        cls = classes[self.engine_name]
+        # with nothing expanded every engine reduces to the one constant, which the Chebyshev grid
+        # (one node, one coefficient) represents and the others are not built for
+        cls = classes[self.engine_name] if params else ChebyshevEngine
         # The chain, for an engine that places its nodes rather than deriving them from the box.
         # Not part of `geometry()`, which describes the region and deliberately hands over plain
         # arrays -- mean, rotation, scale -- and not the samples behind them; this is the one
@@ -526,10 +534,10 @@ class Emulator(object):
         xnp = numpy_jax(*training.values())
         for name, (engine, _, fit_params) in self._engines.items():
             if fit_params is None:
-                return engine, xnp.stack([xnp.asarray(training[param]) for param in self.params]), None
+                return engine, _stack_params(xnp, training, self.params), None
         name, (engine, _, fit_params) = next(iter(self._engines.items()))
         mapped = dict(self.output_coordinates(name)[2](training))
-        return engine, xnp.stack([xnp.asarray(mapped[param]) for param in fit_params]), fit_params
+        return engine, _stack_params(xnp, mapped, fit_params), fit_params
 
     def predict(self, **params):
         if not self.trained:
@@ -586,7 +594,7 @@ class Emulator(object):
         # `xnp` so a traced parameter stays traced: np.array() on a tracer raises, and the whole
         # point of the engines being jax-friendly is that a likelihood can jit through this
         xnp = numpy_jax(*training.values())
-        values = xnp.stack([xnp.asarray(training[name]) for name in self.params])
+        values = _stack_params(xnp, training, self.params)
         # an output fitted in coordinates of its own (:meth:`output_coordinates`) is evaluated in
         # them; the map is cached by parameter tuple, since sections sharing a basis share the work
         # phi(x) shared by the engines with the same basis at the same point: one output per engine, and an emulator of many tables
@@ -602,8 +610,7 @@ class Emulator(object):
                 if key not in coordinates:
                     own = self.output_coordinates(name)
                     mapped = dict(own[2](training))
-                    coordinates[key] = xnp.stack([xnp.asarray(mapped[param])
-                                                  for param in fit_params])
+                    coordinates[key] = _stack_params(xnp, mapped, fit_params)
                 point = coordinates[key]
             if isinstance(engine, LinearBasisEngine) and engine.coefficients is not None:
                 shared = (None if fit_params is None else tuple(fit_params), engine.basis_key())
