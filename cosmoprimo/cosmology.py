@@ -822,6 +822,8 @@ def get_engine(engine):
             from . import axiclassy
         elif engine in ['mochiclass', 'mochiclassy']:
             from . import mochiclassy
+        elif engine == 'bpnuclass':
+            from . import bpnuclassy
         elif engine in ['negnuclass', 'negnuclassy']:
             from . import negnuclassy
         elif engine in ['decnuclass', 'decnuclassy']:
