@@ -152,13 +152,14 @@ def tensor_basis(values, powers, domains, basis='chebyshev'):
     values = xnp.asarray(values)
     powers = np.asarray(powers)
     domains = np.asarray(domains, dtype='f8')
-    factors = []
+    # a product onto ones rather than over a stack: with no parameter (an emulator that expands nothing) the basis is the constant
+    phi = xnp.ones((powers.shape[0],) + tuple(values.shape[1:]))
     for index in range(powers.shape[1]):
         low, high = domains[index]
         scaled = (2. * values[index] - low - high) / (high - low)
         table = evaluate(scaled, int(powers[:, index].max()))
-        factors.append(table[powers[:, index]])
-    return xnp.prod(xnp.stack(factors), axis=0)
+        phi = phi * table[powers[:, index]]
+    return phi
 
 
 def expand_dict(value, names, label=''):

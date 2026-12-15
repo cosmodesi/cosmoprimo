@@ -78,8 +78,10 @@ class TrainingSet(object):
     fixed : dict, default=None
         Parameters held at a reference value during sampling -- in particular those a scaling
         removes from the grid, which the calculator still needs a value for.
-    checkpoint : str, default=None
-        ``.npz`` path; resumption reads it and skips finished nodes.
+    checkpoint : str or list, default=None
+        ``.npz`` path; resumption reads it and skips finished nodes. A list, for a target feeding several emulators (a joint
+        training, see :meth:`~.emulate.Emulator.train`): the outputs named ``'{index}:{name}'`` are checkpointed in the index-th
+        path as ``name``, so each emulator keeps its own file; a node is finished when every file holds it.
     chunk : str, float, default=None
         Wall-clock budget for one run, e.g. ``'30min'``. The training stops cleanly and reports
         ``partial``; rerun to continue.
@@ -137,6 +139,15 @@ class TrainingSet(object):
         self._output_template = {}
 
     # ── state ──────────────────────────────────────────────────────────────────
+    def _checkpoints(self):
+        """``[(path, prefix)]``: each checkpoint file and the prefix of the outputs it holds -- all of them (``''``) for a single
+        path, the ``'{index}:'`` ones for the index-th of a list."""
+        if not self.checkpoint:
+            return []
+        if isinstance(self.checkpoint, (list, tuple)):
+            return [(str(path), f'{index}:') for index, path in enumerate(self.checkpoint)]
+        return [(str(self.checkpoint), '')]
+
     def _load(self):
         """Evaluations from the checkpoint, restricted to nodes this run actually wants.
 
@@ -150,7 +161,8 @@ class TrainingSet(object):
 
         So the stored rows are filtered to the current set. What does not belong is dropped, not
         carried: it is another design's evaluation, and the only thing it could do here is get
-        fitted.
+        fitted. With several files (a joint training), only the nodes every file holds are kept: the
+        others are evaluated again, for all.
 
         Reading happens on rank 0, which is where the values live (see :meth:`_evaluate`); what
         every rank needs is the keys (what is done, hence what each round evaluates) and the
@@ -158,20 +170,29 @@ class TrainingSet(object):
         """
         rank = self.mpicomm.rank if self.mpicomm is not None else 0
         keys, shapes = [], {}
-        if rank == 0 and self.checkpoint and os.path.exists(self.checkpoint):
-            stored = dict(np.load(self.checkpoint, allow_pickle=True))
+        checkpoints = self._checkpoints()
+        if rank == 0 and checkpoints and all(os.path.exists(path) for path, _ in checkpoints):
+            stored = [dict(np.load(path, allow_pickle=True)) for path, _ in checkpoints]
             wanted = {tuple(np.round(row, 12)) for row in self.nodes}
-            keep = [index for index, row in enumerate(stored['nodes'])
-                    if tuple(np.round(row, 12)) in wanted]
-            dropped = len(stored['nodes']) - len(keep)
+            # the rows of the first file, in its order, whose node this set wants and every other file holds (with one file: the
+            # rows whose node this set wants, as before joint trainings); the other files are read at the same nodes
+            others = [{tuple(np.round(row, 12)): index for index, row in enumerate(data['nodes'])} for data in stored[1:]]
+            first_nodes = [tuple(np.round(row, 12)) for row in stored[0]['nodes']]
+            keep = [index for index, node in enumerate(first_nodes)
+                    if node in wanted and all(node in other for other in others)]
+            dropped = sum(node not in wanted for node in first_nodes)
             if dropped:
-                self.logger.info(f'checkpoint holds {len(stored["nodes"])} nodes for a set of '
+                self.logger.info(f'checkpoint holds {len(first_nodes)} nodes for a set of '
                                  f'{len(self.nodes)}; {dropped} belong to another design and are '
-                                 f'ignored (delete {os.path.basename(self.checkpoint)} to retrain '
+                                 f'ignored (delete {os.path.basename(checkpoints[0][0])} to retrain '
                                  f'from scratch)')
-            keys = [tuple(stored['nodes'][index]) for index in keep]
-            self.values = {name: [stored[name][index] for index in keep]
-                           for name in stored if name != 'nodes'}
+            keys = [tuple(stored[0]['nodes'][index]) for index in keep]
+            self.values = {}
+            for file_index, (data, (_, prefix)) in enumerate(zip(stored, checkpoints)):
+                rows = keep if file_index == 0 else [others[file_index - 1][first_nodes[index]] for index in keep]
+                for name in data:
+                    if name != 'nodes':
+                        self.values[f'{prefix}{name}'] = [data[name][row] for row in rows]
             shapes = {name: np.shape(value[0]) for name, value in self.values.items() if len(value)}
         if self.mpicomm is not None and self.mpicomm.size > 1:
             keys, shapes = self.mpicomm.bcast((keys, shapes), root=0)
@@ -184,12 +205,12 @@ class TrainingSet(object):
         # Written aside, then renamed: under MPI the other ranks read the checkpoint in _load while
         # rank 0 may be writing it, and a read of a half-written zip raised BadZipFile on one rank,
         # leaving the others blocked in the next collective until the allocation ran out.
-        if self.checkpoint:
-            partial = f'{self.checkpoint}.partial'
+        for path, prefix in self._checkpoints():
+            partial = f'{path}.partial'
             with open(partial, 'wb') as file:
                 np.savez(file, nodes=np.array(self.keys),
-                         **{name: np.array(value) for name, value in self.values.items()})
-            os.replace(partial, self.checkpoint)
+                         **{name[len(prefix):]: np.array(value) for name, value in self.values.items() if name.startswith(prefix)})
+            os.replace(partial, path)
 
     @property
     def done(self):
@@ -220,7 +241,7 @@ class TrainingSet(object):
             # emulator's cache filename rather than chosen, so it is not obvious from the outside
             # -- and it is what to delete when a run should start over.
             self.logger.info(f'{len(todo)}/{len(self.nodes)} nodes to evaluate; '
-                             + (f'checkpointing to {self.checkpoint}' if self.checkpoint
+                             + (f'checkpointing to {", ".join(path for path, _ in self._checkpoints())}' if self.checkpoint
                                 else 'no checkpoint (nothing is resumable)'))
         started, index = time.time(), 0
         saved_at, saved_time = self.done, time.time()
@@ -444,19 +465,32 @@ class TrainingSet(object):
         self._complete_or_raise()
         return np.array(self.keys)
 
-    def outputs(self):
-        """What the calculator returned, ``{name: (nnodes, ...)}``.
+    def outputs(self, prefix='', pop=False):
+        """What the calculator returned, ``{name: (nnodes, ...)}``: the outputs whose name starts with
+        *prefix*, named without it (``'{index}:'``, an emulator's outputs in a joint training: see
+        :meth:`~.emulate.Emulator.train`), every output by default. *pop*: each output is taken out of
+        the training set as it is stacked, so that the set is not held twice.
 
         Collective under MPI: the values are held by rank 0 alone until here, and are broadcast
         one output at a time (each well under the 2 GB pickle cap; the whole set need not be).
         """
         self._complete_or_raise()
-        if self.mpicomm is not None and self.mpicomm.size > 1:
-            names = self.mpicomm.bcast(list(self.values), root=0)
-            for name in names:
+        mpi = self.mpicomm is not None and self.mpicomm.size > 1
+        names = [name for name in self.values if name.startswith(prefix)] if not mpi or self.mpicomm.rank == 0 else None
+        if mpi:
+            names = self.mpicomm.bcast(names, root=0)
+        result = {}
+        for name in names:
+            if mpi:
                 value = self.mpicomm.bcast(np.array(self.values[name]) if self.mpicomm.rank == 0 else None, root=0)
+            else:
+                value = np.array(self.values[name])
+            if pop:
+                self.values.pop(name, None)
+            elif mpi:
                 self.values[name] = list(value)
-        return {name: np.array(value) for name, value in self.values.items()}
+            result[name[len(prefix):]] = value
+        return result
 
     def _complete_or_raise(self):
         if not self.complete:
