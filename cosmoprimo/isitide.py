@@ -6,6 +6,7 @@ import warnings
 import numpy as np
 
 from .camb import CambEngine, Background as CambBackground, Thermodynamics, Primordial, Transfer, Harmonic, Fourier
+from .cosmology import CosmologyInputError
 from . import utils, constants
 
 
@@ -20,13 +21,19 @@ class Background(CambBackground):
         r"""IDE growth rate :math:`f_Q = f + g` (:math:`f = d\ln D / d\ln a` of
         :math:`\delta_{cb}`), from isitide's linear growth ODE (background only).
         """
-        return self.ba.get_fQ_growth_rate_from_ODE(z)
+        try:
+            return self.ba.get_fQ_growth_rate_from_ODE(z)
+        except self._engine.camb.baseconfig.CAMBError as exc:
+            raise CosmologyInputError from exc
 
     @utils.flatarray(dtype=np.float64)
     def growth_factor(self, z):
         r"""Growth factor :math:`D(z)` of :math:`\delta_{cb}`, normalized to D(0)=1, from isitide's
         linear growth ODE."""
-        return self.ba.get_growth_factor_from_ODE(z)
+        try:
+            return self.ba.get_growth_factor_from_ODE(z)
+        except self._engine.camb.baseconfig.CAMBError as exc:
+            raise CosmologyInputError from exc
 
 
 class IsitideEngine(CambEngine):
