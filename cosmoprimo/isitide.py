@@ -42,6 +42,8 @@ class IsitideEngine(CambEngine):
     name = 'isitide'
     _default_cosmological_parameters = dict(w=-1.0, wa=0.0)
     _default_calculation_parameters = dict(dark_energy_model='IDEModel1')
+    # IDE MOD: isitide's own HMcode2020 (IDE growth), not cosmoprimo.hmcode (uncoupled growth, kmax 200 h/Mpc, where isitide's HMcode times out)
+    _cosmoprimo_hmcode = False
 
     def _set_camb(self):
         import isitide

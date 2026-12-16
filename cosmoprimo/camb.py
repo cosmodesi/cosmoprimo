@@ -48,6 +48,7 @@ class CambEngine(BaseEngine):
 
     """Engine for the Boltzmann code CAMB."""
     name = 'camb'
+    _cosmoprimo_hmcode = True  # IDE MOD: False keeps the engine's own HMcode2020 for non_linear='mead2020' (isitide: IDE growth)
 
     def __init__(self, *args, **kwargs):
         # Big thanks to https://github.com/LSSTDESC/CCL/blob/master/pyccl/boltzmann.py!
@@ -138,7 +139,7 @@ class CambEngine(BaseEngine):
             # 'mead2020': HMcode2020 of cosmoprimo.hmcode on CAMB's linear spectra (the same model as CAMB's, one implementation for every
             # engine), its linear table reaching 200 h/Mpc (hmcode extrapolates from 100, the last points of a table being its least
             # accurate); CAMB's own still runs when lensing is requested, for the lensed C_ell and C_L^phiphi.
-            self._hmcode = non_linear == 'mead2020'
+            self._hmcode = non_linear == 'mead2020' and self._cosmoprimo_hmcode
             if self._hmcode:
                 all_params['kmax'] = max(all_params['kmax'], 200. * self['h'])  # all_params: base_params are already merged in
                 if not base_params['Want_CMB_lensing']:
