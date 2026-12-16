@@ -266,6 +266,8 @@ class Space(object):
     def is_correlated(self, threshold=0.1):
         """Whether whitening can buy anything: a diagonal covariance whitens to a pure rescaling,
         which changes nothing and only obscures the parameter names."""
+        if len(self.params) < 2:
+            return False
         off = np.abs(self.correlation - np.eye(len(self.params)))
         return bool(off.max() > threshold)
 

@@ -173,8 +173,11 @@ def test_thermodynamics(params):
         assert np.allclose(th_class.theta_cosmomc, cosmo['theta_cosmomc'], atol=0., rtol=3e-6)
         assert np.allclose(th.theta_cosmomc, cosmo['theta_cosmomc'], atol=0., rtol=3e-6)
     for engine in ['eisenstein_hu', 'eisenstein_hu_nowiggle', 'eisenstein_hu_nowiggle_variants']:
-        for name in ['z_drag', 'rs_drag']:
-            assert np.allclose(getattr(th, name), getattr(th_class, name), atol=0, rtol=1e-2)
+        th = Thermodynamics(cosmo, engine=engine)  # fits: z_drag, rs_drag (Eisenstein & Hu 1998), z_star (Hu & Sugiyama 1996, +0.65%)
+        # the variants engine has drag fits of its own, measured -3.7% (z_drag) and +1.9% (rs_drag) from CLASS
+        for name, rtol in [('z_drag', 5e-2 if engine.endswith('variants') else 1e-2), ('rs_drag', 5e-2 if engine.endswith('variants') else 1e-2),
+                           ('z_star', 1e-2)]:
+            assert np.allclose(getattr(th, name), getattr(th_class, name), atol=0, rtol=rtol)
 
 
 @pytest.mark.parametrize('params', list_params)
@@ -1587,9 +1590,10 @@ def test_rs():
 def test_bbn():
     from cosmoprimo.fiducial import DESI
     fiducial = DESI(extra_params={'sBBN file': 'bbn/sBBN.dat'})
-    cosmo = DESI(extra_params={'sBBN file': 'bbn/sBBN_2017.dat'})
+    cosmo = DESI(extra_params={'sBBN file': 'bbn/sBBN_2017.dat'})  # the DESI fiducial BBN table, whatever the CLASS default
     test = DESI()
     assert test.rs_drag == cosmo.rs_drag
+    assert DESI(extra_params={'sBBN file': 'bbn/sBBN_2025.dat'}).rs_drag != test.rs_drag  # CLASS >= 3.3 default
     print(fiducial.rs_drag / cosmo.rs_drag - 1.)
 
 

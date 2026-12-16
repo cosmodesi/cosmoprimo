@@ -197,15 +197,16 @@ class Background(DefaultBackground):
         return self.Omega_m(z)**(0.55 + 0.05 * (1 + wz1))
 
 
-@utils.addproperty('rs_drag', 'z_drag')
+@utils.addproperty('rs_drag', 'z_drag', 'z_star')
 class Thermodynamics(BaseSection):
     """
     Calculate redshift and sound horizon at drag epoch.
-    using numerical fit from Eisenstein & Hu 1998.
+    using numerical fit from Eisenstein & Hu 1998; and the redshift of last scattering ``z_star``, from the fit of Hu & Sugiyama 1996.
 
     References
     ----------
     https://arxiv.org/abs/astro-ph/9709112 eq.4 & 5
+    https://arxiv.org/abs/astro-ph/9510117 eq. E1
     """
     def __init__(self, engine):
         """
@@ -218,6 +219,11 @@ class Thermodynamics(BaseSection):
         super().__init__(engine)
         self._rs_drag = engine.rs_drag * engine['h']
         self._z_drag = engine.z_drag
+        # Hu & Sugiyama (1996) Eq. E1, with the total matter density (massive neutrinos included), as theta_cosmomc's in cosmology.py
+        omega_b, omega_m = engine['omega_b'], engine['omega_m']
+        g1 = 0.0783 * omega_b**-0.238 / (1. + 39.5 * omega_b**0.763)
+        g2 = 0.560 / (1. + 21.1 * omega_b**1.81)
+        self._z_star = 1048. * (1. + 0.00124 * omega_b**-0.738) * (1. + g1 * omega_m**g2)
 
 
 @utils.addproperty('k_pivot', 'n_s', 'alpha_s', 'beta_s')

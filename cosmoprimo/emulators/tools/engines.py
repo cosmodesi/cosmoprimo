@@ -440,11 +440,36 @@ class LinearBasisEngine(BaseEngine):
     #: family is fixed, an instance one where the engine lets it be chosen.
     basis = 'chebyshev'
 
-    def predict(self, values):
-        """``values``: physical parameters, in :attr:`params` order."""
+    def basis_values(self, values):
+        """:math:`\\phi(x)` at physical parameters *values* (in :attr:`params` order), shape ``(nterms,)`` or ``(nterms, npoints)``."""
+        return tensor_basis(self.to_internal(values), self.powers, self.domains, basis=self.basis)
+
+    def basis_key(self):
+        """A fingerprint of everything :meth:`basis_values` depends on (class, family, multi-indices, domains, input geometry): two
+        engines with the same key give the same :math:`\\phi(x)`, so a caller predicting many outputs at one point evaluates it once
+        (:meth:`~.emulate.Emulator._evaluate`). Conservative: a geometry entry without a stable representation (a callable) only
+        prevents sharing."""
+        import hashlib
+
+        def plain(value):
+            if isinstance(value, np.ndarray) or hasattr(value, '__array__') and not isinstance(value, (str, bytes)):
+                array = np.asarray(value)
+                return ('array', array.dtype.str, array.shape, hashlib.sha1(np.ascontiguousarray(array).tobytes()).hexdigest())
+            if isinstance(value, dict):
+                return ('dict', tuple((str(key), plain(item)) for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))))
+            if isinstance(value, (list, tuple)):
+                return ('seq', tuple(plain(item) for item in value))
+            return repr(value)
+
+        return plain((type(self).__name__, self.basis, np.asarray(self.powers), np.asarray(self.domains, dtype='f8'),
+                      self._geometry_state()))
+
+    def predict(self, values, basis_values=None):
+        """``values``: physical parameters, in :attr:`params` order; ``basis_values``: :meth:`basis_values` at them, if the caller
+        has it already (an engine sharing this one's :meth:`basis_key`)."""
         if self.coefficients is None:
             raise ValueError('not fitted')
-        basis = tensor_basis(self.to_internal(values), self.powers, self.domains, basis=self.basis)
+        basis = self.basis_values(values) if basis_values is None else basis_values
         return jnp.tensordot(self.coefficients, basis, axes=(0, 0))
 
     def contract(self, matrix):

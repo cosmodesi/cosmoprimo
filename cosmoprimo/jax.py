@@ -920,8 +920,35 @@ def cumulative_quad(func, t, y0=0.):
     return jnp.concatenate([jnp.zeros(1, dtype=increments.dtype) + y0, y0 + jnp.cumsum(increments)])
 
 
-def odeint(fun, y0, t, args=(), method='rk4'):
+def odeint(fun, y0, t, args=(), method='rk4', linear=False):
+    r"""
+    Solve :math:`y' = f(y, t)` on the nodes ``t``, by Runge-Kutta steps between them.
 
+    Parameters
+    ----------
+    fun : callable
+        :math:`f`, ``fun(y, t, *args)``.
+    y0 : float, array
+        The solution at ``t[0]``.
+    t : array
+        Nodes.
+    args : tuple, default=()
+        Further arguments of ``fun``.
+    method : str, default='rk4'
+        'rk1' (Euler), 'rk2' (midpoint) or 'rk4'.
+    linear : bool, default=False
+        Whether :math:`f` is affine in :math:`y`, :math:`f(y, t) = A(t) y + b(t)` (the caller's statement: not checked). Under jax, the
+        steps are then computed in parallel rather than one after the other: each is a matrix on :math:`(y, 1)`, with :math:`A`
+        and :math:`b` read off ``fun`` (forward Jacobian at :math:`y = 0`, and its value there) at every node and midpoint, and their
+        cumulative products are a parallel prefix (``jax.lax.associative_scan``), of depth :math:`\log_2` of the number of steps.
+        The same Runge-Kutta arithmetic but for the order of the products; on GPU a sequential scan is bound by the launch latency
+        of its steps (HMcode's growth, 300 RK4 steps of a 2 x 2 system, batch of 16: 8.1 ms, against 0.31 ms in parallel).
+
+    Returns
+    -------
+    y : array
+        The solution at ``t``, shape ``t.shape + np.shape(y0)``.
+    """
     jnp = numpy_jax(t)
     t = jnp.asarray(t)  # type: ignore[union-attr]
     shape = t.shape
@@ -959,11 +986,55 @@ def odeint(fun, y0, t, args=(), method='rk4'):
             return (y, t), y
 
     tmp = func(y0, t[0])
-    s = jax.lax.scan if use_jax(tmp) else scan_numpy
-    toret = s(integrator, (y0, t[0]), t)[1]
+    if linear and use_jax(tmp) and t.size > 1:
+        toret = _linear_odeint(func, y0, t, method, np.shape(tmp), tmp.dtype)
+    else:
+        s = jax.lax.scan if use_jax(tmp) else scan_numpy
+        toret = s(integrator, (y0, t[0]), t)[1]
     if not shape:
         toret = toret[0]
     return toret.reshape(shape + np.shape(tmp))
+
+
+def _linear_odeint(func, y0, t, method, state_shape, dtype):
+    """:func:`odeint` of an affine ``func``, the steps in parallel (see ``linear``): the solution at ``t``, shape ``(t.size,) + state_shape``."""
+    import jax.numpy as jnp
+    size = int(np.prod(state_shape, dtype=int))
+    zero = jnp.zeros(size, dtype=dtype)
+
+    def flat_func(y, time):
+        return jnp.ravel(func(y.reshape(state_shape), time))
+
+    def augmented(time):
+        # [[A, b], [0, 0]] on (y, 1)
+        matrix = jax.jacfwd(lambda y: flat_func(y, time))(zero)
+        top = jnp.concatenate([matrix, flat_func(zero, time)[:, None]], axis=1)
+        return jnp.concatenate([top, jnp.zeros((1, size + 1), dtype=top.dtype)], axis=0)
+
+    matrices = jax.vmap(augmented)
+    step = t[1:] - t[:-1]
+    identity = jnp.eye(size + 1, dtype=dtype)
+    start = matrices(t[:-1])
+    if method == 'rk1':
+        steps = identity + step[:, None, None] * start
+    else:
+        middle = matrices(t[:-1] + step / 2)
+        step = step[:, None, None]
+        if method == 'rk2':
+            steps = identity + step * (middle @ (identity + step * start / 2))
+        elif method == 'rk4':
+            k1 = start
+            k2 = middle @ (identity + step * k1 / 2)
+            k3 = middle @ (identity + step * k2 / 2)
+            k4 = matrices(t[1:]) @ (identity + step * k3)
+            steps = identity + step / 6. * (k1 + 2 * k2 + 2 * k3 + k4)
+        else:
+            raise ValueError(f'unknown method {method!r}')
+    # the product of each step by the earlier ones
+    products = jax.lax.associative_scan(lambda earlier, later: later @ earlier, steps)
+    initial = jnp.concatenate([jnp.ravel(jnp.asarray(y0, dtype=dtype)), jnp.ones(1, dtype=dtype)])
+    states = jnp.concatenate([initial[None, :], products @ initial], axis=0)[:, :size]
+    return states.reshape((t.size,) + tuple(state_shape))
 
 
 def bracket(f, init, maxiter=15, maxtries=3):
