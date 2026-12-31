@@ -548,8 +548,9 @@ class BaseCosmoParams(BaseClass):
             #    return params['N_eff'] - sum(T_ncdm_over_cmb**4 * (4. / 11.)**(-4. / 3.)
             #       for T_ncdm_over_cmb in params['T_ncdm_over_cmb'])
             if name == 'N_eff':
-                return sum(T_ncdm_over_cmb**4 * (4. / 11.)**(-4. / 3.)\
-                           for T_ncdm_over_cmb in params['T_ncdm_over_cmb']) + params['N_ur']
+                jnp = numpy_jax(params['m_ncdm'])
+                return sum(jnp.where(m < 0., -1., 1.) * T_ncdm_over_cmb**4 * (4. / 11.)**(-4. / 3.)
+                           for m, T_ncdm_over_cmb in zip(params['m_ncdm'], params['T_ncdm_over_cmb'])) + params['N_ur']
             if name == 'theta_cosmomc':
                 ba = cosmo.get_background()
                 rs, zstar = _compute_rs_cosmomc(
@@ -598,6 +599,11 @@ class BaseCosmoParams(BaseClass):
             If 'drhodm', return derivative of energy density w.r.t. to mass ``m``.
             If 'p', return pressure.
 
+        Note
+        ----
+        Densities and pressures are negative for negative masses: those of the opposite mass, times -1
+        (`arXiv:2407.10965 <https://arxiv.org/abs/2407.10965>`_).
+
         Returns
         -------
         rho_ncdm : array
@@ -610,7 +616,8 @@ class BaseCosmoParams(BaseClass):
         z = jnp.asarray(z)
 
         def compute(T_ncdm_over_cmb, m_ncdm):
-            return compute_ncdm_momenta(T_cmb * T_ncdm_over_cmb, m_ncdm, z=z, out=out) /\
+            return jnp.where(m_ncdm < 0., -1., 1.) *\
+                  compute_ncdm_momenta(T_cmb * T_ncdm_over_cmb, m_ncdm, z=z, out=out) /\
                   (1 + z)**3 / h2
 
         if species is None:
@@ -1220,7 +1227,8 @@ class Cosmology(BaseCosmoParams):
             jnp = np
 
         def _make_float(value):
-            return jnp.array(value, dtype='f8')
+            # constants stay constants: in a function that jax compiles, an array of jax.numpy would be traced, and e.g. the universe not known to be flat
+            return numpy_jax(*(value if isinstance(value, (tuple, list)) else [value])).array(value, dtype='f8')
 
         if 'H0' in params:
             params['h'] = params.pop('H0') / 100.
@@ -1247,8 +1255,9 @@ class Cosmology(BaseCosmoParams):
         for name, value in list(params.items()):
             if name.startswith('omega'):
                 omega = params.pop(name)
-                Omega = _make_float(omega) / h**2  # array to cope with tuple,
-                                                   # lists for e.g. omega_ncdm
+                Omega = _make_float(omega)  # array to cope with tuple, lists for e.g. omega_ncdm
+                if use_jax(Omega) or np.any(Omega != 0.):  # 0 does not depend on h
+                    Omega = Omega / h**2
                 params_name = name.replace('omega', 'Omega')
                 assert params_name not in params, 'found both {} and {},\
                     must be added to _conflict_parameters'.format(name, params_name)
@@ -1483,8 +1492,9 @@ class Cosmology(BaseCosmoParams):
         N_eff = params.pop('N_eff', constants.NEFF)
         # We remove massive neutrinos
         if N_ur is None:
-            N_ur = N_eff - sum(T_ncdm_over_cmb**4 * (4. / 11.)**(-4. / 3.)
-                               for T_ncdm_over_cmb in T_ncdm_over_cmb)
+            # and those of negative mass count negatively, hence spectra are continuous through 0
+            N_ur = N_eff - sum(numpy_jax(m).where(m < 0., -1., 1.) * T_ncdm_over_cmb**4 * (4. / 11.)**(-4. / 3.)
+                               for m, T_ncdm_over_cmb in zip(m_ncdm, T_ncdm_over_cmb))
             # Which is just the high-redshift limit of what is below; leaving it there for clarity
             # N_eff = (rho_r / rho_g - 1) / (7. / 8. * (4. / 11.)**(4. / 3.))  # as defined in
             # class_public https://github.com/lesgourg/class_public/blob/aa92943e4ab86b56970953589b4897adf2bd0f99/source/background.c#L2051
@@ -2166,6 +2176,21 @@ def find_conflicts(name, conflicts=tuple()):
         if name in conf:
             return conf
     return ()
+
+
+def _get_transverse_distance(distance, K):
+    r"""Return the comoving transverse distance for the comoving radial distance ``distance``, in :math:`\mathrm{Mpc}/h`, and the curvature ``K``, in :math:`(h/\mathrm{Mpc})^{2}`."""
+    from .jax import select, switch
+    jnp = numpy_jax(distance, K)
+    # When flat, sqrt(|K|) takes a placeholder value that keeps sqrt(|K|) distance << 1. Under jax.vmap the switch evaluates every branch,
+    # and a 0 / 0 or an overflowing sinh in an unused branch would make the gradient NaN.
+    sqrt_abs_K = jnp.sqrt(jnp.where(K == 0, 1e-20, jnp.abs(K)))
+
+    def flat(distance): return distance
+    def closed(distance): return jnp.sin(sqrt_abs_K * distance) / sqrt_abs_K
+    def open(distance): return jnp.sinh(sqrt_abs_K * distance) / sqrt_abs_K
+
+    return switch(select(K == 0, 0, select(K > 0, 1, 2)), [flat, closed, open], distance)
 
 
 @utils.addproperty('H0', 'h', 'N_ur', 'N_ncdm', 'm_ncdm', 'm_ncdm_tot', 'N_eff', 'T0_cmb',
@@ -2878,13 +2903,7 @@ class BaseBackground(BaseSection):
         angular_diameter_distance : float, array
             angular diameter distance to ``z``, in :math:`\mathrm{Mpc}/h`.
         """
-        from .jax import select, switch
-        K = self.K  # in (h/Mpc)^2
-        index = select(K == 0, 0, select(K > 0, 1, 2))
-        def flat(chi): return chi
-        def close(chi): return self._np.sin(self._np.sqrt(K) * chi) / self._np.sqrt(K)
-        def open(chi): return self._np.sinh(self._np.sqrt(-K) * chi) / self._np.sqrt(-K)
-        return switch(index, [flat, close, open], self.comoving_radial_distance(z)) / (1 + z)
+        return _get_transverse_distance(self.comoving_radial_distance(z), self.K) / (1 + z)
 
     @utils.flatarray(iargs=[0, 1])
     def angular_diameter_distance_2(self, z1, z2):
@@ -2909,7 +2928,7 @@ class BaseBackground(BaseSection):
             Angular diameter distance of object at :math:`z_{2}` as seen by observer at
             :math:`z_{1}`, in :math:`\mathrm{Mpc}/h`.
         """
-        from .jax import select, switch, exception
+        from .jax import exception
 
         def warn(z1, z2):
             if np.any(z2 < z1):
@@ -2919,14 +2938,7 @@ class BaseBackground(BaseSection):
                     )
 
         exception(warn, z1, z2, level='warning')
-        K = self.K  # in (h/Mpc)^2
-        index = select(K == 0, 0, select(K > 0, 1, 2))
-        def flat(chi): return chi
-        def close(chi): return self._np.sin(self._np.sqrt(K) * chi) / self._np.sqrt(K)
-        def open(chi): return self._np.sinh(self._np.sqrt(-K) * chi) / self._np.sqrt(-K)
-        return switch(index, [flat, close, open],
-                      self.comoving_radial_distance(z2) - self.comoving_radial_distance(z1)) /\
-                        (1 + z2)
+        return _get_transverse_distance(self.comoving_radial_distance(z2) - self.comoving_radial_distance(z1), self.K) / (1 + z2)
 
     @utils.flatarray()
     def comoving_transverse_distance(self, z):

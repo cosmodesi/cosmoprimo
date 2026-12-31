@@ -43,6 +43,9 @@ class HMcode2020(object):
     _k_table = np.geomspace(1e-3, 1e2, 512)
     #: sigma(R) at the halo radii by one FFT correlation per redshift; False: the direct quadrature at each radius
     _use_sigma_fft = True
+    #: Largest step in ln(k) of the wavenumbers where the one-halo term is integrated over halo masses: it is a smooth function of k, read at the
+    #: requested ones by a cubic spline in log-log. An array (wavenumbers, masses) for each redshift is most of the memory of gradients
+    _step_one_halo = 0.2
     #: The Omega_m range the FFT table's k extent is sized for (the radii scale as Omega_m^(-1/3)); beyond it the shift is clipped
     _Omega_m_range = (0.005, 2.)
 
@@ -55,7 +58,8 @@ class HMcode2020(object):
         self.Omega0_k = 1. - self.Omega0_m - self.Omega0_de
         self.h, self.n_s, self.w0_fld, self.wa_fld, self.T0_cmb = (cosmo[name] for name in ['h', 'n_s', 'w0_fld', 'wa_fld', 'T_cmb'])
         # number of massive neutrino species, the mass split evenly (cold-matter ratio only)
-        self.N_ncdm = max(np.sum(np.atleast_1d(cosmo['m_ncdm']) > 0.), 1)
+        jnp = numpy_jax(cosmo['m_ncdm'])
+        self.N_ncdm = jnp.maximum(jnp.sum(jnp.atleast_1d(jnp.asarray(cosmo['m_ncdm'])) > 0.), 1)
         self._np = jnp = numpy_jax(self.Omega0_cdm, self.Omega0_b, self.Omega0_m, self.Omega0_de, self.h, self.n_s,
                                    self.w0_fld, self.wa_fld)
         # massive-neutrino fraction of the matter
@@ -333,6 +337,10 @@ class HMcode2020(object):
         transfer = log_term / (log_term + (14.2 + 731. / (1. + 62.5 * q_nowiggle)) * q_nowiggle**2)
         nowiggle_shape = k_wiggle**(self.n_s + 3.) * transfer**2
 
+        # wavenumbers where the one-halo term is integrated: k if there are few of them; a cubic spline takes at least 4
+        size_one_halo = int(np.ceil(np.log(k[-1] / k[0]) / self._step_one_halo)) + 1
+        k_one_halo = np.geomspace(k[0], k[-1], size_one_halo) if 4 <= size_one_halo < k.size else k
+
         def one_redshift(pk_z, pk_cb_z, redshift):
             # the integrals read the linear spectra rebinned on the internal table, extrapolated in log-log beyond it
             delta2 = Interpolator1D(k_table, Interpolator1D(k, pk_z * delta2_factor, **log_log)(k_table), **log_log)
@@ -397,7 +405,7 @@ class HMcode2020(object):
             sheth_tormen = st_amplitude * (1. + (st_q * nu**2)**(-st_p)) * jnp.exp(-st_q * nu**2 / 2.)
             # Fourier transform of the NFW profile truncated at the virial radius, normalized to W(k -> 0) = 1, clipped to [0, 1]:
             # k r_s with the scale radius r_s = R_v / c, and k (r_s + R_v)
-            k_scale_radius = k[:, None] * nu[None, :]**eta * virial_radius[None, :] / concentration[None, :]
+            k_scale_radius = k_one_halo[:, None] * nu[None, :]**eta * virial_radius[None, :] / concentration[None, :]
             k_outer = (1. + concentration[None, :]) * k_scale_radius
             si_inner, ci_inner = sici(k_scale_radius)
             si_outer, ci_outer = sici(k_outer)
@@ -409,6 +417,9 @@ class HMcode2020(object):
             integrand = sheth_tormen[None, :] * window**2 * mass[None, :]
             # trapezoidal rule in nu; only the cold matter clusters in haloes
             one_halo = jnp.sum((integrand[:, 1:] + integrand[:, :-1]) / 2. * jnp.diff(nu)[None, :], axis=-1)
+            if k_one_halo is not k:
+                one_halo = one_halo + np.finfo('f8').tiny  # it may be 0 at large redshifts
+                one_halo = Interpolator1D(k_one_halo, one_halo, interp_x='log', interp_fun='log', extrap=True, assume_sorted=True)(k)
             one_halo = one_halo * (1. - self.f_ncdm)**2 / self.mean_density * delta2_factor
             # damped below k_star
             x_star = (k / k_star)**4

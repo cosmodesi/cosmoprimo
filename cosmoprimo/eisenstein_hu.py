@@ -164,16 +164,19 @@ class Background(DefaultBackground):
         https://ui.adsabs.harvard.edu/abs/1992ARA%26A..30..499C/abstract, eq. 29
         """
         def growth(z):
-            return 1. / (1 + z) * 5 * self.Omega_m(z) /2.\
+            # Omega_m(z) and Omega_de(z) are evaluated once each, sharing rho_crit(z), since every density is a spline lookup.
+            rho_crit = self.rho_crit(z)
+            Omega_m, Omega_de = self.rho_m(z) / rho_crit, self.rho_de(z) / rho_crit
+            return 1. / (1 + z) * 5 * Omega_m /2.\
                 /(
-                self.Omega_m(z)**(4. / 7.) - self.Omega_de(z)
-                + (1. + self.Omega_m(z) / 2.) * (1 + self.Omega_de(z) / 70.)
+                Omega_m**(4. / 7.) - Omega_de
+                + (1. + Omega_m / 2.) * (1 + Omega_de / 70.)
                 )
 
         growthz = growth(z)
         if znorm is not None:
             return (1. + znorm) * growthz
-        return growth(z) / growth(0.)
+        return growthz / growth(0.)
 
     @utils.flatarray()
     def growth_rate(self, z):
@@ -268,7 +271,7 @@ class Primordial(BaseSection):
         -------
         float : :math:`\ln(10^{10}A_s)`
         """
-        return np.log(1e10 * self.A_s)
+        return self._np.log(1e10 * self.A_s)
 
     def pk_k(self, k, mode='scalar'):
         r"""
