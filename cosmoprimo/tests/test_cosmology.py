@@ -58,6 +58,113 @@ def test_engine():
     assert type(cosmo.get_background()) is type(cosmo.get_background(engine='camb'))
 
 
+def test_ebax_parameters():
+    """The parameters of a model reach the engine, also those named as densities; constants are not traced in compiled functions."""
+    pytest.importorskip('ebax')
+    import jax
+
+    def get_strength(omega_rc):
+        return Cosmology(engine='ebax', ebax_model='ndgp', omega_rc=omega_rc).get_background().gravity(z=0.)[0]
+
+    strengths = [get_strength(omega_rc) for omega_rc in [0.05, 0.1]]
+    assert 1.01 < strengths[0] < strengths[1] - 0.01
+    assert np.allclose(jax.jit(get_strength)(0.05), strengths[0])  # the universe is known to be flat
+
+    cosmo = Cosmology(engine='ebax', m_ncdm=0.06)
+    models = []
+
+    def get_model(h, omega_cdm):
+        models.append(cosmo.clone(h=h, omega_cdm=omega_cdm).engine._ebax_model)
+        return h
+
+    jax.jit(get_model)(0.7, 0.12)
+    assert models == [cosmo.engine._ebax_model]
+
+    # the wavenumbers of the power spectra are chosen for a range of h, which includes its ends
+    def get_sigma8(h):
+        return cosmo.clone(h=h, omega_cdm=0.12).sigma8_m
+
+    assert np.isfinite(get_sigma8(1.))
+    with pytest.raises(CosmologyInputError): get_sigma8(1.1)
+    assert np.all(np.isnan(jax.jit(jax.vmap(get_sigma8))(np.array([0.7, 1., 1.1]))) == [False, False, True])
+
+
+def test_ebax_conventions():
+    """The strengths of gravity are those of the models that ebax defines this way, and velocities have the sign of the other engines."""
+    pytest.importorskip('ebax')
+    import ebax
+    import jax
+    from ebax.background import Background as EbaxBackground
+    from cosmoprimo.ebax import MODELS, MODELS_WITH_GRAVITY
+
+    models = [model for model in MODELS if 'quasi_static' in jax.eval_shape(lambda params: EbaxBackground.compute(params, model=model), ebax.MODELS[model].params).diagnostics]
+    assert set(models) == set(MODELS_WITH_GRAVITY)
+
+    params, of = {'h': 0.68, 'm_ncdm': 0.06, 'z_pk': np.array([0., 1.])}, ('delta_cb', 'theta_cb')
+    spectra = []
+    for engine in ['camb', 'ebax']:
+        k, z, pk = Cosmology(engine=engine, **params).get_fourier().table(of=of)
+        spectra.append(np.array([np.interp(np.geomspace(1e-3, 1., 20), k, pk[:, np.argmin(np.abs(z - redshift))]) for redshift in params['z_pk']]))
+    assert np.allclose(*spectra, rtol=1e-2)
+
+
+def test_ebax_diverging_perturbations():
+    """Where the perturbations diverge, the engine raises an error, gives nan or, with ``violation='clip'``, the spectra of another theory, and tells by how much the theory is outside."""
+    pytest.importorskip('ebax')
+    from cosmoprimo.cosmology import CosmologyComputationError
+    import jax
+
+    # mu > 2 Sigma; an unstable scalar field, or alpha_B > 2; a negative density of cold dark matter, or scattering that amplifies its velocity
+    for model, valid, diverging in [('mu_sigma', [{'mu0': 0.99}, {'mu0': 1.5, 'Sigma0': 0.5}], [{'mu0': 0.999}, {'mu0': 1.5}]),
+                                    ('growth_index', [{'gamma_0': 0.42}, {'gamma_0': 0.3, 't_k': 3.}], [{'gamma_0': 0.3}]),
+                                    ('propto_omega', [{'c_B': -1.05, 'c_M': 1.3}, {'c_B': 0.3}], [{'c_B': 0.5, 'c_M': -0.5}, {'c_B': 3.3, 'c_M': 2.}]),
+                                    ('interacting', [{'dark_exchange': 0.5}, {'xi_ds': 50., 'w0_fld': -1.2}],
+                                     [{'dark_exchange': 0.9}, {'xi_ds': 10., 'dark_exchange_cdm': 1e-3, 'w0_fld': -1.05}, {'xi_ds': 10., 'dark_exchange_cdm': -1e-3, 'w0_fld': -0.9}])]:
+        for params in valid:
+            cosmo = Cosmology(engine='ebax', ebax_model=model, **params)
+            assert 0.2 < cosmo.sigma8_m < 1.2 and cosmo.engine.violations['ebax_domain'] == 0., (model, params)
+        for params in diverging:
+            with pytest.raises(CosmologyComputationError): Cosmology(engine='ebax', ebax_model=model, **params).sigma8_m
+            assert np.isnan(jax.jit(lambda params: Cosmology(engine='ebax', ebax_model=model, **params).sigma8_m)(params)), (model, params)
+            cosmo = Cosmology(engine='ebax', ebax_model=model, extra_params={'violation': 'clip'}, **params)
+            assert 0.2 < cosmo.sigma8_m < 1.2 and cosmo.engine.violations['ebax_domain'] > 0., (model, params)
+
+
+def test_ebax_growth():
+    """The functions of the equation of growth follow from the background, and the spectra obey this equation."""
+    pytest.importorskip('ebax')
+
+    z, step = np.linspace(0., 3., 7), 1e-3
+    for params in [{'m_ncdm': 0.1, 'w0_fld': -0.9, 'wa_fld': 0.1}, {'Omega_k': 0.05}, {'ebax_model': 'interacting', 'dark_exchange': 0.2, 'dark_exchange_cdm': 0.02},
+                   {'ebax_model': 'decaying', 'decay_fraction': 0.1, 'decay_rate': 50.}, {'ebax_model': 'interacting_thawing', 'dark_exchange': 0.2, 'w0_fld': -0.8}]:
+        background = Cosmology(engine='ebax', **params).get_background()
+        friction, attraction, dilution = background.exchange(z)
+        rates = [background.efunc((1. + z) * np.exp(shift * step) - 1.) for shift in [0., 1., 2.]]  # towards the past, on one side as z = 0 is the last redshift
+        assert np.allclose(friction, 2. + (3. * np.log(rates[0]) - 4. * np.log(rates[1]) + np.log(rates[2])) / (2. * step), rtol=0., atol=1e-3)
+        matter = background.Omega_cdm(z) + background.Omega_b(z)
+        assert np.allclose(attraction, 1.5 * matter, rtol=1e-4)
+        # energy that is proportional to the density of cold dark matter does not dilute its perturbations
+        assert np.allclose(dilution, params.get('dark_exchange', 0.) * background.Omega_de(z) / matter, rtol=1e-4)
+
+    # lengths are in Mpc / h, as wavenumbers
+    background, k2 = Cosmology(engine='ebax', ebax_model='bertschinger_zukin', beta_1=1.2, lambda_1=20., exp_s=1.).get_background(), 0.1**2
+    h1, D0, N3, N5 = background.gravity(z)
+    scale2 = k2 * 20.**2 / (1. + z)
+    assert np.allclose(h1 * (D0 + N5 * k2) / (D0 + N3 * k2), (1. + 1.2 * scale2) / (1. + scale2), rtol=1e-4)
+    with pytest.raises(NotImplementedError):
+        background.exchange(z)
+
+    # the perturbed energy that cold dark matter receives is taken from dark energy: otherwise, the attraction is that of the matter times 0.92 today
+    cosmo = Cosmology(engine='ebax', ebax_model='interacting', dark_exchange_mixed_H0=0.2)
+    lna, step, k = np.linspace(-1.5, -0.1, 4), 0.05, 0.1
+    contrasts, velocities = [np.array([np.sqrt(cosmo.get_fourier().pk_interpolator(of=of)(k, np.exp(-lna - shift * step) - 1.)) for shift in [-1., 0., 1.]]) for of in ['delta_cb', 'theta_cb']]
+    friction, attraction, dilution = cosmo.get_background().exchange(np.exp(-lna) - 1.)
+    assert np.allclose((contrasts[2] - contrasts[0]) / (2. * step), velocities[1] - dilution * contrasts[1], rtol=3e-3)
+    assert np.allclose((velocities[2] - velocities[0]) / (2. * step) + friction * velocities[1], attraction * contrasts[1], rtol=1e-2)
+    with pytest.raises(NotImplementedError):
+        cosmo.get_background().gravity(z)
+
+
 list_params = [{}, {'sigma8': 1., 'non_linear': 'mead'}, {'logA': 3., 'non_linear': 'mead'},
                {'A_s': 2e-9, 'alpha_s': -0.2}, {'lensing': True},
                {'m_ncdm': 0.1, 'neutrino_hierarchy': 'normal'}, {'Omega_k': 0.1},

@@ -52,6 +52,14 @@ BBKS
   :inherited-members:
   :show-inheritance:
 
+ebax
+~~~~
+
+.. automodule:: cosmoprimo.ebax
+  :members:
+  :inherited-members:
+  :show-inheritance:
+
 DISCO-EB
 ~~~~~~~~
 

@@ -29,6 +29,13 @@ jac = jax.jacfwd(lambda params: DESI(**params, engine='capse').get_harmonic().le
 jac(dict(omega_cdm=0.25))
 ```
 
+The engine ``'ebax'`` solves the Einstein-Boltzmann equations in compiled CPU and CUDA code: it gives the background, the linear power spectra, those of the CMB, and their derivatives, in reverse or forward mode.
+
+```
+jac = jax.jacrev(lambda params: DESI(**params, engine='ebax').get_fourier().sigma8_m)
+jac(dict(omega_cdm=0.12))
+```
+
 ## Documentation
 
 Documentation is hosted on Read the Docs, [cosmoprimo docs](https://cosmoprimo.readthedocs.io/).
@@ -44,6 +51,9 @@ If one wants to use CLASS:
 
 If one wants to use CAMB:
 - camb
+
+If one wants to use the differentiable Einstein-Boltzmann solver ebax:
+- ebax, and jax
 
 If one wants to use DISCO-EB (differentiable JAX Einstein-Boltzmann solver):
 - discoeb (which pulls jax, diffrax, equinox, jaxtyping, jax_cosmo, lineax).

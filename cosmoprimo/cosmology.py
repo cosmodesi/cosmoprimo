@@ -808,7 +808,7 @@ def get_engine(engine):
     Parameters
     ----------
     engine : type, string
-        Engine or one of ['class', 'camb', 'eisenstein_hu', 'eisenstein_hu_nowiggle',
+        Engine or one of ['class', 'camb', 'ebax', 'eisenstein_hu', 'eisenstein_hu_nowiggle',
         'eisenstein_hu_nowiggle_variants', 'bbks', 'discoeb'].
 
     Returns
@@ -854,6 +854,8 @@ def get_engine(engine):
             from . import eisenstein_hu_nowiggle_variants
         elif engine == 'bbks':
             from . import bbks
+        elif engine == 'ebax':
+            from . import ebax
         elif engine in ['discoeb', 'disco_eb', 'disco-eb']:
             from . import discoeb
             engine = 'discoeb'
@@ -1253,7 +1255,8 @@ class Cosmology(BaseCosmoParams):
         # does not, and jax cannot fold a loop whose input is traced
         input_omegas = {}
         for name, value in list(params.items()):
-            if name.startswith('omega'):
+            # the engine reads its own parameters under the name that it declares
+            if name.startswith('omega') and name not in engine._default_cosmological_parameters:
                 omega = params.pop(name)
                 Omega = _make_float(omega)  # array to cope with tuple, lists for e.g. omega_ncdm
                 if use_jax(Omega) or np.any(Omega != 0.):  # 0 does not depend on h
@@ -1553,10 +1556,13 @@ class Cosmology(BaseCosmoParams):
             raise CosmologyInputError('w(a -> 0) = w0_fld + wa_fld > 1 / 3 (found {:.2f}),\
                                        violates radiation domination at early time'.format(value))
 
-        value = params['w0_fld'] + params['wa_fld']
-        value = exception_or_nan(value, value >= 1. / 3., error)
-        for name in ['w0_fld', 'wa_fld']:
-            params[name] = jnp.where(jnp.isnan(value), jnp.nan, params[name])
+        # 'interacting_thawing' of ebax has no wa: w(a) is built from w0, wp and wb, with w -> -1 at early times for any w0.
+        # The w0 + wa limit below is a w0wa-parametrisation condition that does not apply to it.
+        if params.get('ebax_model', '') != 'interacting_thawing':
+            value = params['w0_fld'] + params['wa_fld']
+            value = exception_or_nan(value, value >= 1. / 3., error)
+            for name in ['w0_fld', 'wa_fld']:
+                params[name] = jnp.where(jnp.isnan(value), jnp.nan, params[name])
 
         params['use_ppf'] = bool(params.get('use_ppf', True))
 
