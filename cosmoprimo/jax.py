@@ -13,7 +13,8 @@ try:
     # raise ImportError
     import jax
     from jax import numpy, scipy
-    jax.config.update('jax_enable_x64', True)
+    if 'JAX_ENABLE_X64' not in os.environ:  # else, the choice of the user
+        jax.config.update('jax_enable_x64', True)
 except ImportError:
     jax = None
     import numpy

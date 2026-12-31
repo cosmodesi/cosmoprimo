@@ -179,9 +179,24 @@ def test_bisect_numpy():
     else:
         raise AssertionError('non-convergence did not raise')
 
+def test_double_precision():
+    """Double precision is turned on in JAX, unless the user chose otherwise."""
+    import os
+    import subprocess
+    import sys
+    import pytest
+
+    pytest.importorskip('jax')
+    code = 'import cosmoprimo.jax, jax; print(jax.config.jax_enable_x64)'
+    environ = {name: value for name, value in os.environ.items() if name != 'JAX_ENABLE_X64'}
+    for update, expected in [({}, 'True'), ({'JAX_ENABLE_X64': '1'}, 'True'), ({'JAX_ENABLE_X64': '0'}, 'False')]:
+        assert subprocess.run([sys.executable, '-c', code], env=environ | update, check=True, capture_output=True, text=True).stdout.split('\n')[-2] == expected
+
+
 if __name__ == '__main__':
 
     test_jax()
+    test_double_precision()
     test_bisect_numpy()
     test_least_squares()
     test_redshift_array()

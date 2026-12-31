@@ -36,6 +36,9 @@ jac = jax.jacrev(lambda params: DESI(**params, engine='ebax').get_fourier().sigm
 jac(dict(omega_cdm=0.12))
 ```
 
+When imported, **cosmoprimo** turns on double precision in JAX, which accurate results need, unless the environment variable `JAX_ENABLE_X64` is set.
+Apple GPUs do not support double precision: on a Mac, run JAX on the CPU, with `export JAX_PLATFORMS=cpu`.
+
 ## Documentation
 
 Documentation is hosted on Read the Docs, [cosmoprimo docs](https://cosmoprimo.readthedocs.io/).
