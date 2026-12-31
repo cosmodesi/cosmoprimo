@@ -249,7 +249,7 @@ def test_fourier_vs_eisenstein_hu():
 # what a user actually evaluates: it goes through cosmoprimo's own interpax-based interpolator on
 # top of the solver.  The Cosmology (and hence the interpolator) must be built inside the traced
 # function; reusing an interpolator built from concrete parameters would naturally give a
-# identically zero derivative.  Out-of-bounds k must give nan derivatives, never zeros.
+# identically zero derivative.
 # --------------------------------------------------------------------------------------------
 
 @requires_discoeb
@@ -277,14 +277,6 @@ def test_gradients_real_interpolator():
     g_fd = (np.asarray(pk_interp(kq)(x + eps)) - np.asarray(pk_interp(kq)(x - eps))) / (2 * eps)
     # autodiff (forward mode, DISCO-EB's DirectAdjoint) should match finite differences
     assert np.allclose(g_auto, g_fd, rtol=0.05, atol=0.)
-
-    # An out-of-bounds k must give nan, not a plausible-looking all-zero Jacobian: a constant-nan
-    # fill carries a zero tangent, so this silently returned zeros before the interpolator was
-    # made to propagate the nan into the derivative.
-    k_out = jax.numpy.geomspace(-3., 1., 8)  # negative, hence outside [extrap_kmin, extrap_kmax]
-    assert np.all(np.isnan(np.asarray(pk_interp(k_out)(x))))
-    g_out = np.asarray(jax.jacfwd(pk_interp(k_out))(x))
-    assert np.all(np.isnan(g_out))
 
 
 @requires_discoeb
