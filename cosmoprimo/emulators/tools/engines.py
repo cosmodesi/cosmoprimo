@@ -472,6 +472,16 @@ class LinearBasisEngine(BaseEngine):
         basis = self.basis_values(values) if basis_values is None else basis_values
         return jnp.tensordot(self.coefficients, basis, axes=(0, 0))
 
+    def select(self, columns):
+        """The engine of the outputs *columns* only (a slice), sharing the basis. The coefficients are linear in the outputs, so
+        fitting several outputs at once and selecting each gives the same engines as fitting each alone, for the cost of one."""
+        if self.coefficients is None:
+            raise ValueError('not fitted')
+        new = self.__class__.__new__(self.__class__)
+        new.__dict__.update(self.__dict__)
+        new.coefficients = self.coefficients[:, columns]
+        return new
+
     def contract(self, matrix):
         """Left-multiply the output by a fixed ``matrix``, exactly, by contracting coefficients.
 

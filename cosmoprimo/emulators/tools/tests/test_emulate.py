@@ -435,3 +435,26 @@ def test_outlier_cuts_look_at_the_transformed_values(caplog):
     assert dropped(Emulator) > 0
     # amplitude divided out: nothing is an outlier in the values the engine is fitted to
     assert dropped(Scaled) == 0
+
+
+@pytest.mark.parametrize('engine', ['chebyshev', 'polynomial'])
+def test_outputs_fitted_together(engine, monkeypatch):
+    """The outputs sharing the options of the emulator are fitted in one call, whatever their shapes: same coefficients as one by one."""
+    def target(params):
+        shape = np.sin(params['a']) * np.linspace(1., 2., 6) + params['b']**2
+        return {'spectrum': shape, 'scalar': 1e4 * params['a'] * params['b'], 'matrix': np.exp(shape.reshape(2, 3)), 'other': shape[:2]}
+
+    options = {'order': 4} if engine == 'polynomial' else {}
+    emulators = []
+    for limit in [0, Emulator.FIT_LIMIT]:
+        monkeypatch.setattr(Emulator, 'FIT_LIMIT', limit)
+        emulators.append(Emulator(target, Space(bounds={'a': (0., 1.), 'b': (0., 1.)}), engine=engine, **options).train(budget=4, per_output={'other': {'budget': 2}}))
+    alone, together = [emulator._engines for emulator in emulators]
+    assert set(alone) == set(together) == {'spectrum', 'scalar', 'matrix', 'other'}
+    for name in alone:
+        assert alone[name][1:] == together[name][1:]
+        assert np.allclose(alone[name][0].coefficients, together[name][0].coefficients, rtol=0., atol=1e-11 * np.abs(alone[name][0].coefficients).max())
+    if engine == 'polynomial':
+        assert np.allclose(alone['matrix'][0].residual, together['matrix'][0].residual, rtol=1e-6)
+    point = {'a': 0.3, 'b': 0.6}
+    assert np.shape(emulators[1].predict(**point)['scalar']) == () and np.shape(emulators[1].predict(**point)['matrix']) == (2, 3)

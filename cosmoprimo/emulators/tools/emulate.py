@@ -142,6 +142,9 @@ class Emulator(object):
     #: predicts confidently and is wrong everywhere.
     version = 1
 
+    #: Number of values (nodes times components) up to which outputs are fitted together: 1 GB.
+    FIT_LIMIT = 2**27
+
     def __init__(self, target, space, engine='chebyshev', constraints=None, violation='raise', **options):
         from .constraints import as_constraint
         if not callable(target):
@@ -172,7 +175,7 @@ class Emulator(object):
 
     # ── the hooks: override any, ignore the rest ───────────────────────────────
     def output_coordinates(self, name):
-        """The coordinates output *name* is fitted in, or ``None`` for the emulator's own.
+        r"""The coordinates output *name* is fitted in, or ``None`` for the emulator's own.
 
         ``(space, params, to_training)``: the :class:`Space` the engine takes its geometry from,
         the parameters it expands, and a callable turning a point in the emulator's own training
@@ -564,9 +567,26 @@ class Emulator(object):
             if sampled:
                 columns = [emulator.node_params.index(name) for name in emulator.params]
                 inputs = np.asarray(inputs)[:, columns]
-            coordinates = {}      # cached by parameter tuple: several outputs share one basis
+            # Outputs with the options and the coordinates of the emulator are fitted in one call, if its engine is linear in them, in blocks
+            # of at most FIT_LIMIT values. Each of the others is fitted alone.
+            from .engines import LinearBasisEngine
+            alone, blocks, size = [], [], np.inf
             for name, values in transformed.items():
-                values = np.asarray(values)
+                if (not isinstance(built, LinearBasisEngine) or emulator.output_coordinates(name) is not None
+                    or name in per_output or name.split('.', 1)[0] in per_output):
+                    alone.append([name])
+                    continue
+                number = len(values) * int(np.prod(np.shape(values[0])))
+                if size + number > emulator.FIT_LIMIT:
+                    blocks.append([])
+                    size = 0
+                blocks[-1].append(name)
+                size += number
+            coordinates = {}      # cached by parameter tuple: several outputs share one basis
+            for names in alone + blocks:
+                name = names[0]
+                shapes = {name: np.shape(transformed[name])[1:] for name in names}
+                values = np.concatenate([np.reshape(transformed.pop(name), (len(inputs), -1)) for name in names], axis=1)
                 options = {'budget': budget, **kwargs,
                            **per_output.get(name, per_output.get(name.split('.', 1)[0], {}))}
                 own = emulator.output_coordinates(name)
@@ -583,11 +603,15 @@ class Emulator(object):
                     fit_inputs = coordinates[key]
                     options = {**options, 'space': space, 'params': fit_params}
                 fit = emulator._engine(**options)
-                fit.fit(fit_inputs, values.reshape(len(values), -1), method=method,
-                        basis_budget=basis_budget) \
-                    if fit.name == 'chebyshev' else fit.fit(fit_inputs,
-                                                            values.reshape(len(values), -1))
-                emulator._engines[name] = (fit, values.shape[1:], fit_params)
+                if fit.name == 'chebyshev':
+                    fit.fit(fit_inputs, values, method=method, basis_budget=basis_budget)
+                else:
+                    fit.fit(fit_inputs, values)
+                start = 0
+                for name, shape in shapes.items():
+                    stop = start + int(np.prod(shape))
+                    emulator._engines[name] = (fit if len(names) == 1 else fit.select(slice(start, stop)), shape, fit_params)
+                    start = stop
             if not emulator._engines:
                 raise RuntimeError('the target returned no outputs, so there is nothing to fit')
         return emulators if joint else self

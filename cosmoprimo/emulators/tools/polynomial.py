@@ -488,9 +488,9 @@ class PolynomialEngine(LinearBasisEngine):
         # The residual is the whole quality statement a regression can make: it is exact nowhere,
         # so a fit that misses its own samples badly has a basis too small for the target, and
         # nothing further downstream will say so.
-        predicted = design @ self.coefficients
-        scale = float(np.abs(outputs).max())
-        self.residual = float(np.sqrt(np.mean((predicted - outputs) ** 2)) / (scale or 1.))
+        # Kept by output, for `select`.
+        squares, scales = self._output_residuals = np.mean((design @ self.coefficients - outputs) ** 2, axis=0), np.abs(outputs).max(axis=0)
+        self.residual = float(np.sqrt(np.mean(squares)) / (np.max(scales) or 1.))
         condition = largest / float(singular.min()) if singular.min() > 0 else np.inf
         self.logger.info(
             f'least-squares fit on {nsamples}'
@@ -498,6 +498,12 @@ class PolynomialEngine(LinearBasisEngine):
             + f' samples, {nterms} terms, condition number {condition:.1f}, '
               f'relative rms residual {self.residual:.2e}')
         return self
+
+    def select(self, columns):
+        new = super().select(columns)
+        squares, scales = new._output_residuals = tuple(value[columns] for value in self._output_residuals)
+        new.residual = float(np.sqrt(np.mean(squares)) / (np.max(scales) or 1.))
+        return new
 
     # ── state ─────────────────────────────────────────────────────────────────
     def __getstate__(self):

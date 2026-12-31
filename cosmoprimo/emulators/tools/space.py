@@ -200,7 +200,7 @@ class Space(object):
                     index = self.params.index(name)
                     self.samples[:, index] = _forward(spec)(self.samples[:, index])
             self.mean = np.average(self.samples, axis=0, weights=self.weights)
-            self._covariance = np.cov(self.samples, rowvar=False, aweights=self.weights)
+            self._covariance = np.atleast_2d(np.cov(self.samples, rowvar=False, aweights=self.weights))
         elif covariance is not None:
             if params is None:
                 raise ValueError('`params` is required with `covariance` (it names and orders them)')
