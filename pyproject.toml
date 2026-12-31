@@ -24,7 +24,7 @@ isitgr = ["isitgr"]
 mgcamb = ["mgcamb @ git+https://github.com/adematti/MGCAMB"]
 astropy = ["astropy"]
 extras = ["pyfftw"]
-jax = ["jax", "interpax"]
+jax = ["jax"]
 plotting = ["matplotlib"]
 
 [tool.setuptools]

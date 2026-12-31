@@ -16,13 +16,19 @@ from .jax import register_pytree_node_class
 try:
     import jax
 
-    def jax_gamma(x):
-        result_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
-        return jax.pure_callback(numpy_gamma, result_shape, x)
-
     def jax_loggamma(x):
-        result_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
-        return jax.pure_callback(numpy_loggamma, result_shape, x)
+        """Return the logarithm of the gamma function for real positive or complex ``x``, on the same branch as :func:`scipy.special.loggamma`."""
+        # JAX has no complex version, and a program that calls scipy is not saved in JAX's compilation cache.
+        # This is Stirling's series at x + 12, followed by the recurrence relation.
+        shift = 12
+        shifted = x + shift
+        # B_2n / (2n (2n - 1)), with B_2n the Bernoulli numbers
+        series = sum(coefficient / shifted**(2 * order + 1) for order, coefficient in enumerate([1. / 12., -1. / 360., 1. / 1260., -1. / 1680., 1. / 1188., -691. / 360360., 1. / 156.]))
+        return (shifted - 0.5) * jax.numpy.log(shifted) - shifted + 0.5 * np.log(2. * np.pi) + series - sum(jax.numpy.log(x + step) for step in range(shift))
+
+    def jax_gamma(x):
+        """Return the gamma function for real positive or complex ``x``."""
+        return jax.numpy.exp(jax_loggamma(x))
 except ImportError:
     pass
 

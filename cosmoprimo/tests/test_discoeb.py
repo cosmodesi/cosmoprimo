@@ -1,7 +1,7 @@
 """Tests for the DISCO-EB engine.
 
 The DISCO-EB engine wraps a JAX Einstein-Boltzmann solver, so these tests run the *real* solver
-by default; they are only skipped when DISCO-EB (or jax/interpax) is not importable.
+by default; they are only skipped when DISCO-EB (or jax) is not importable.
 
 The solve is stiff and vmapped, and its dominant cost in a test session is the JIT compilation of
 the autodiff transform rather than the number of adaptive steps, so the settings below are kept
@@ -25,11 +25,10 @@ except ImportError:
     _HAS_JAX = False
 
 _HAS_DISCOEB = importlib.util.find_spec('discoeb') is not None
-_HAS_INTERPAX = importlib.util.find_spec('interpax') is not None
 
 requires_discoeb = pytest.mark.skipif(
-    not (_HAS_JAX and _HAS_DISCOEB and _HAS_INTERPAX),
-    reason='the DISCO-EB engine requires jax, interpax and DISCO-EB to be installed')
+    not (_HAS_JAX and _HAS_DISCOEB),
+    reason='the DISCO-EB engine requires jax and DISCO-EB to be installed')
 
 
 # Fiducial parameters, close to Planck/DESI (a single massive neutrino family, as DISCO-EB uses).
@@ -246,7 +245,7 @@ def test_fourier_vs_eisenstein_hu():
 # --------------------------------------------------------------------------------------------
 # Gradients / Jacobians.  DISCO-EB is autodifferentiable and the engine keeps the whole
 # params -> P(k) chain traceable.  The important test is the *interpolated* spectrum, which is
-# what a user actually evaluates: it goes through cosmoprimo's own interpax-based interpolator on
+# what a user actually evaluates: it goes through cosmoprimo's own interpolator on
 # top of the solver.  The Cosmology (and hence the interpolator) must be built inside the traced
 # function; reusing an interpolator built from concrete parameters would naturally give a
 # identically zero derivative.

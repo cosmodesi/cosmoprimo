@@ -39,7 +39,7 @@ parameters are obtained with cosmoprimo's standard jax pattern::
 DISCO-EB's *internal* splines (its thermal history, neutrino background, ...) are simply traced
 through as part of the differentiable solve; they are never exposed.  On the cosmoprimo side the
 power spectrum is handed to cosmoprimo's own :class:`~cosmoprimo.PowerSpectrumInterpolator2D`,
-which is itself jax-friendly (via ``interpax``), so the quantities built on it --
+which is itself jax-friendly, so the quantities built on it --
 :meth:`Fourier.pk_interpolator`, :meth:`Fourier.sigma_rz`, ``sigma8`` -- are differentiable too,
 exactly as for the other jax-friendly engines.  Only :class:`Thermodynamics` and :class:`Transfer`
 post-process DISCO-EB's output with ``numpy.interp`` and are therefore evaluated concretely.
@@ -856,7 +856,7 @@ class Fourier(BaseSection):
         if key not in self._pk_interpolators:
             ka, za, pka = self.table(non_linear=non_linear, of=of)
             # self._np (not np) so the table stays a jax array in jax mode: cosmoprimo's
-            # PowerSpectrumInterpolator2D is itself jax-friendly (via interpax), so sigma_rz,
+            # PowerSpectrumInterpolator2D is itself jax-friendly, so sigma_rz,
             # sigma8, ... remain differentiable w.r.t. the cosmological parameters.
             #
             # With a single output redshift the 2D interpolator has nothing to interpolate along

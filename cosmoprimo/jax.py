@@ -7,30 +7,13 @@ logging.getLogger('jax._src.lib.xla_bridge').addFilter(
 )
 
 
-# jax array types
-array_types = ()
-
 import numpy as np
 
 try:
     # raise ImportError
-    import jax, jaxlib
-    from jax import config
-    config.update('jax_enable_x64', True)
+    import jax
     from jax import numpy, scipy
-    array_types = []
-    # Types only -- nothing is instantiated. `type(numpy.array(0))` used to build a jax array
-    # right here, which brings the CUDA backend up at import with every visible device claimed;
-    # `desilike.distributed.initialize()` then cannot assign one GPU per rank, and `srun -n 4`
-    # died with CUDA_ERROR_OUT_OF_MEMORY inside the import. `jax.Array` is the public base of
-    # the concrete array type, so the isinstance verdicts are unchanged.
-    # Tracer must stay last in this list: `use_jax(tracer_only=True)` reads `array_types[-1:]`.
-    for line in ['jax.Array', 'jax.core.Tracer']:
-        try:
-            array_types.append(eval(line))
-        except AttributeError:
-            pass
-    array_types = tuple(array_types)
+    jax.config.update('jax_enable_x64', True)
 except ImportError:
     jax = None
     import numpy
@@ -55,10 +38,11 @@ def jit(*args, **kwargs):
 
 
 def use_jax(*arrays, tracer_only=False):
-    """Whether to use jax.numpy depending on whether array is jax's object."""
-    if tracer_only:
-        return any(isinstance(array, array_types[-1:]) for array in arrays)
-    return any(isinstance(array, array_types) for array in arrays)
+    """Whether any of ``arrays`` is a JAX array or, with ``tracer_only``, is being traced."""
+    if jax is None:
+        return False
+    # Traced values are instances of jax.Array too. No array is created here, as this would start the GPU backend at import, with all visible devices.
+    return any(isinstance(array, jax.core.Tracer if tracer_only else jax.Array) for array in arrays)
 
 
 def numpy_jax(*args, return_use_jax=False):
@@ -140,115 +124,385 @@ else:
     from functools import partial as Partial
 
 
-try:
-    # Monkey-patching interpax, as an error is raised by jit about "method"
-    from interpax import Interpolator1D as _Interpolator1D
-    from interpax import Interpolator2D as _Interpolator2D
-    from equinox import field
-
-    class _JAXInterpolator1D(_Interpolator1D):
-
-        method: str = field(static=True)
-        extrap: bool | float | tuple = field(static=True)
-        period: None | float = field(static=True)
-        axis: int = field(static=True)
-
-    class _JAXInterpolator2D(_Interpolator2D):
-
-        method: str = field(static=True)
-        extrap: bool | float | tuple = field(static=True)
-        period: None | float = field(static=True)
-        axis: int = field(static=True)
-
-    del _Interpolator1D, _Interpolator2D
-
-
-except ImportError:
-    pass
-
-
-#: The interpax method each spline order means, and the names a caller may pass as an order
-#: instead. Both cubics are order 3; ``cubic2`` is the C2 spline, ``cubic`` the C1 one -- see
-#: :func:`_interpax_method` for what separates them.
+# _SPLINE_ORDERS gives the spline method each order means, and _SPLINE_METHODS the order of each method, whose name a caller may pass
+# instead of an order. Both cubics are order 3: 'cubic2' is the C2 spline and 'cubic' the C1 one.
 _SPLINE_METHODS = {'linear': 1, 'cubic': 3, 'cubic2': 3}
 _SPLINE_ORDERS = {1: 'linear', 3: 'cubic2'}
 
 
 def _supported_order(k, size):
-    """The spline order *size* nodes can carry, which is not always the one asked for.
+    """
+    Return the order of the spline *k* that *size* nodes can carry, 1 (linear) through fewer than ``order + 1`` nodes.
 
-    A cubic through fewer than four nodes is not a cubic: interpax builds it anyway and hands the
-    solver a tridiagonal system smaller than its stencil, which numpy tolerates and a GPU does
-    not -- `jaxlib/gpu/sparse_kernels.cc: operation kernel(...) failed`, measured on an A100 for a
-    2-node grid where a 5-node one is fine, in the 1-D interpolator and the 2-D one alike. Two
-    nodes is an ordinary axis, not a corner: a tracer split into two caps gives two effective
-    redshifts.
+    Parameters
+    ----------
+    k : int, str
+        Spline order, or one of :data:`_SPLINE_METHODS`.
+    size : int, None
+        Number of nodes. ``None`` keeps the order of *k*.
 
-    So the order drops to what the nodes support, the way scipy's splines have always done, and
-    the failure becomes a slightly coarser interpolation instead of a crash on one platform.
-
-    *k* is an order, or one of :data:`_SPLINE_METHODS` naming the method itself.
+    Returns
+    -------
+    order : int
     """
     if isinstance(k, str) and k not in _SPLINE_METHODS:
-        raise ValueError(f'unknown spline {k!r}; available {sorted(_SPLINE_METHODS)} '
-                         f'or an order in {sorted(_SPLINE_ORDERS)}')
+        raise ValueError(f'unknown spline {k!r}; available {sorted(_SPLINE_METHODS)} or an order in {sorted(_SPLINE_ORDERS)}')
     order = _SPLINE_METHODS[k] if isinstance(k, str) else int(k)
+    # A cubic system through fewer than four nodes is smaller than its stencil, and the GPU tridiagonal solver fails on it (measured on an
+    # A100 with 2 nodes, jaxlib/gpu/sparse_kernels.cc). Two nodes do occur, e.g. the two effective redshifts of a tracer split in two caps.
     return 1 if size is not None and size < order + 1 else order
 
 
-def _interpax_method(k, size=None):
-    """The interpax method for *k*, lowered to ``linear`` when *size* nodes cannot carry it.
-
-    *k* is an order, or one of :data:`_SPLINE_METHODS` for a caller who wants to name the method:
-    both of interpax's cubics are order 3, and which one is a cost decision as much as an accuracy
-    one. ``cubic2``, what order 3 means, is the C2 spline: it solves a tridiagonal system along
-    every axis, and on a GPU that solve is what an evaluation is made of, since cuSPARSE launches a
-    kernel per system. ``cubic`` estimates the derivatives locally instead and solves nothing.
-
-    Which is more accurate depends on the grid, so neither is right everywhere. On a spectrum over
-    (516 k, 8 z) read back over 0.002 < k < 0.5 h/Mpc and 0.2 < z < 2.6 against CLASS, ``cubic``
-    wins on both counts -- worst relative error 7.7e-4 against 1.4e-3, and 0.28 ms against 10.5 --
-    because local estimates do better on the short axis, which dominates the residual there. On the
-    background's own grids it loses: :class:`~cosmoprimo.cosmology.DefaultBackground` with
-    ``m_ncdm = 0.4`` reproduces its numpy self to 1.4e-4 in comoving distance with ``cubic``
-    against 1e-6 or better with ``cubic2``. So order 3 stays the C2 spline and a caller whose grid
-    is fine in every direction asks for ``cubic`` by name.
-
-    Only the jax backend makes the distinction: scipy's cubic is C2 either way.
+def _spline_method(k, size=None):
     """
+    Return the spline method of *k*, ``'linear'`` if *size* nodes cannot carry it.
+
+    Parameters
+    ----------
+    k : int, str
+        Spline order (3 means ``'cubic2'``), or one of :data:`_SPLINE_METHODS`.
+    size : int, default=None
+        Number of nodes.
+
+    Returns
+    -------
+    method : str
+        ``'linear'``, ``'cubic'`` (C1, the derivative at a knot from the slopes around it) or ``'cubic2'`` (C2, not-a-knot).
+    """
+    # Neither cubic is more accurate everywhere. On a spectrum over (516 k, 8 z) read back against CLASS over 0.002 < k < 0.5 h/Mpc and
+    # 0.2 < z < 2.6, 'cubic' errs by 7.7e-4 at worst against 1.4e-3 for 'cubic2', its local estimates doing better along the short axis.
+    # On the background's grids (DefaultBackground with m_ncdm = 0.4), 'cubic' reproduces the numpy comoving distance to 1.4e-4 against
+    # 1e-6 for 'cubic2'. So order 3 means 'cubic2', and a caller whose grid is fine in every direction asks for 'cubic' by name.
     method = k if isinstance(k, str) else _SPLINE_ORDERS[int(k)]
     if _SPLINE_METHODS[method] > _supported_order(k, size):
         method = 'linear'
     return method
 
 
-def _scipy_convert_method(k):
-    return  {1: 'linear', 3: 'cubic'}[k]
+# The most knots along an axis for which a 'cubic2' spline over fixed knots takes its derivatives at the knots from one product with a
+# matrix, by platform and spline dimension (2048 on other platforms). Above, it solves the tridiagonal system. On a GPU the solve launches
+# a kernel per system, per point under vmap. The value and gradient of a DESI BAO + supernova posterior on the Eisenstein-Hu engine took
+# 68 us per point at a batch of 1024 with the solve, and 4 us with the product (A100). On a CPU the product costs knots**2 per column
+# against knots for the solve. In 1D they are at parity for one point up to 119 knots, and the product is slower from 256 knots (89 us
+# against 46 for 8 columns). In 2D, which solves along both axes, the product is faster at every size measured, up to (516, 60) knots.
+_CUBIC2_PRODUCT_MAX_KNOTS = {('cpu', 1): 128, ('cpu', 2): 600}
 
 
-def _mask_bounds(x, xlim, bounds_error=False):
-    exception = exception_jax if use_jax(*x) else exception_numpy
-    masks = [(xx >= xxlim[0]) & (xx <= xxlim[1]) for xx, xxlim in zip(x, xlim)]
+def _fixed_knots(x, assume_sorted=False, interp='lin'):
+    """
+    Return the knots *x* as a sorted numpy array, in the coordinate the spline interpolates in, or ``None`` if *x* is traced.
 
+    Parameters
+    ----------
+    x : array
+        Knots.
+    assume_sorted : bool, default=False
+        Whether *x* is sorted already.
+    interp : str, default='lin'
+        ``'log'`` to return the log10 of the knots.
+
+    Returns
+    -------
+    knots : array, None
+    """
+    if use_jax(x, tracer_only=True):
+        return None
+    knots = np.asarray(x, dtype='f8')
+    if not assume_sorted:
+        knots = np.sort(knots)
+    return np.log10(knots) if interp == 'log' else knots
+
+
+def _cubic2_system(x, fun):
+    """
+    Return the tridiagonal system whose solution is the derivatives at the knots of the ``'cubic2'`` spline (C2, not-a-knot at both ends).
+
+    Parameters
+    ----------
+    x : array of shape (n,)
+        Knots.
+    fun : array of shape (n, m)
+        Values at the knots, in columns.
+
+    Returns
+    -------
+    lower, diagonal, upper : arrays of shape (n,)
+        Diagonals of the system. ``lower[i]`` is the coefficient of row ``i`` on the unknown ``i - 1`` (``lower[0] = 0``), ``upper[i]``
+        that on the unknown ``i + 1`` (``upper[-1] = 0``).
+    right_hand_side : array of shape (n, m)
+    """
+    jnp = numpy_jax(x, fun)
+    width = jnp.diff(x)
+    # The slope of an interval of zero width (repeated knots) is zero.
+    slope = jnp.diff(fun, axis=0) * jnp.where(width == 0, 0., 1. / jnp.where(width == 0, 1., width))[:, None]
+    # The not-a-knot conditions span the first two and the last two intervals.
+    width_start, width_end = x[2:3] - x[:1], x[-1:] - x[-3:-2]
+    zero = jnp.zeros(1)
+    lower = jnp.concatenate([zero, width[1:], width_end])
+    diagonal = jnp.concatenate([width[1:2], 2. * (width[:-1] + width[1:]), width[-2:-1]])
+    upper = jnp.concatenate([width_start, width[:-1], zero])
+    width_column, start_column, end_column = width[:, None], width_start[:, None], width_end[:, None]
+    right_hand_side = jnp.concatenate([
+        ((width_column[:1] + 2. * start_column) * width_column[1:2] * slope[:1] + width_column[:1]**2 * slope[1:2]) / start_column,
+        3. * (width_column[1:] * slope[:-1] + width_column[:-1] * slope[1:]),
+        (width_column[-1:]**2 * slope[-2:-1] + (2. * end_column + width_column[-1:]) * width_column[-2:-1] * slope[-1:]) / end_column], axis=0)
+    # A knot between intervals of zero width gets a zero derivative, which keeps the system regular.
+    repeated = diagonal == 0
+    return (jnp.where(repeated, 0., lower), jnp.where(repeated, 1., diagonal), jnp.where(repeated, 0., upper),
+            jnp.where(repeated[:, None], 0., right_hand_side))
+
+
+def _solve_tridiagonal(lower, diagonal, upper, right_hand_side):
+    """
+    Solve a tridiagonal system by parallel cyclic reduction, without pivoting, which the splines do not need.
+
+    Parameters
+    ----------
+    lower, diagonal, upper : arrays of shape (n,)
+        Diagonals of the system, see :func:`_cubic2_system`.
+    right_hand_side : array of shape (n, m)
+
+    Returns
+    -------
+    solution : array of shape (n, m)
+    """
+    # Each step expresses the unknowns in terms of others twice further away. On a GPU, it is one array operation per step for all points of a batch, while
+    # jax.lax.linalg.tridiagonal_solve launches several kernels per system: about 100 ms of the 770 ms of the value and gradient of 64 DESI + CMB posteriors (A100).
+    from jax import numpy as jnp
+    rows = jnp.stack([lower, diagonal, upper], axis=1)
+    rows = jnp.concatenate([rows, right_hand_side], axis=1) / diagonal[:, None]  # the diagonal is 1 from now on
+    distance, size = 1, len(diagonal)
+    outside = jnp.zeros((size, rows.shape[1])).at[:, 1].set(1.)  # equations of unknowns that are 0
+    while distance < size:
+        below = jnp.concatenate([outside[:distance], rows[:-distance]])
+        above = jnp.concatenate([rows[distance:], outside[:distance]])
+        lower, upper = rows[:, :1], rows[:, 2:3]
+        diagonal = 1. - lower * below[:, 2:3] - upper * above[:, :1]
+        rows = jnp.concatenate([-lower * below[:, :1], diagonal, -upper * above[:, 2:3], rows[:, 3:] - lower * below[:, 3:] - upper * above[:, 3:]], axis=1) / diagonal
+        distance *= 2
+    return rows[:, 3:]
+
+
+@functools.lru_cache(maxsize=32)  # up to 32 MB each on a GPU
+def _cubic2_operator(knots_bytes):
+    """
+    Return the matrix whose product with the values at fixed knots gives the derivatives there of the ``'cubic2'`` spline.
+
+    Parameters
+    ----------
+    knots_bytes : bytes
+        Knots, float64, as bytes (the key of the cache).
+
+    Returns
+    -------
+    operator : array of shape (n, n), None
+        ``None`` if the system is singular or the matrix is not finite.
+    """
+    from scipy.linalg import solve_banded
+    knots = np.frombuffer(knots_bytes, dtype='f8')
+    # The derivatives are linear in the values, so the matrix holds the derivatives of the columns of the identity.
+    lower, diagonal, upper, right_hand_side = _cubic2_system(knots, np.eye(knots.size))
+    # solve_banded takes the upper diagonal in row 0, shifted right by one, the diagonal in row 1, and the lower diagonal in row 2, shifted left.
+    banded = np.array([np.concatenate([[0.], upper[:-1]]), diagonal, np.concatenate([lower[1:], [0.]])])
+    try:
+        operator = solve_banded((1, 1), banded, right_hand_side, check_finite=False)
+    except np.linalg.LinAlgError:
+        return None
+    return operator if np.isfinite(operator).all() else None
+
+
+def _spline_derivatives(x, fun, method, axis=0, knots=None, ndim=1):
+    """
+    Return the derivatives at the knots of the spline through *fun* along *axis*.
+
+    Parameters
+    ----------
+    x : array of shape (n,)
+        Knots.
+    fun : array
+        Values at the knots, of size n along *axis*.
+    method : str
+        ``'cubic'`` (C1) or ``'cubic2'`` (C2, not-a-knot).
+    axis : int, default=0
+        Axis of *fun* along the knots.
+    knots : array, default=None
+        The knots as a numpy array if they are fixed (see :func:`_fixed_knots`), ``None`` if they are traced.
+    ndim : int, default=1
+        Dimension of the spline, 1 or 2.
+
+    Returns
+    -------
+    derivatives : array, of the shape of *fun*
+    """
+    fun = numpy.moveaxis(fun, axis, 0)
+    shape = fun.shape
+    fun = fun.reshape(shape[0], -1)
+    if method == 'cubic':
+        # The derivative at a knot is the mean of the slopes of the two intervals around it, and the end slope at either end.
+        width = numpy.diff(x)
+        slope = numpy.diff(fun, axis=0) * numpy.where(width == 0, 0., 1. / numpy.where(width == 0, 1., width))[:, None]
+        derivatives = numpy.concatenate([slope[:1], 0.5 * (slope[:-1] + slope[1:]), slope[-1:]], axis=0)
+    else:
+        # Fixed knots up to _CUBIC2_PRODUCT_MAX_KNOTS take one product with a matrix, the others a tridiagonal solve.
+        max_knots = _CUBIC2_PRODUCT_MAX_KNOTS.get((jax.default_backend(), ndim), 2048)
+        operator = _cubic2_operator(knots.tobytes()) if knots is not None and knots.size <= max_knots else None
+        if operator is None:
+            solve = jax.lax.linalg.tridiagonal_solve if jax.default_backend() == 'cpu' else _solve_tridiagonal
+            derivatives = solve(*_cubic2_system(x, fun))
+        else:
+            derivatives = numpy.dot(operator, fun)
+    return numpy.moveaxis(derivatives.reshape(shape), 0, axis)
+
+
+def _mask_bounds(arrays, limits, bounds_error=False):
+    """
+    Return the masks of the points of each array within its limits.
+
+    Parameters
+    ----------
+    arrays : list of arrays
+        Points, one array per axis.
+    limits : list of tuples
+        Lower and upper limits, one tuple per axis.
+    bounds_error : bool, default=False
+        Whether to raise a :class:`ValueError` if a point is outside the limits.
+
+    Returns
+    -------
+    masks : list of boolean arrays
+    """
+    exception = exception_jax if use_jax(*arrays) else exception_numpy
+    masks = [(array >= lower) & (array <= upper) for array, (lower, upper) in zip(arrays, limits)]
     if bounds_error:
-        # masks and x passed as arguments (not closed over), so the check receives plain numpy values in the callback
-        def raise_error(*arrays):
-            for mask, xx, xxlim in zip(arrays[:len(masks)], arrays[len(masks):], xlim):
+        # The masks and the arrays are arguments of the check rather than closed over, so that the check receives numpy values in the callback.
+        def raise_error(*values):
+            for mask, array, (lower, upper) in zip(values[:len(masks)], values[len(masks):], limits):
                 if not mask.all():
-                    raise ValueError(
-                        'input outside of extrapolation range (min: {} vs. {}; '
-                        'max: {} vs. {})'.format(xx.min(), xxlim[0], xx.max(), xxlim[1])
-                    )
-        exception(raise_error, *masks, *x)
-
+                    raise ValueError(f'input outside of extrapolation range (min: {array.min()} vs. {lower}; max: {array.max()} vs. {upper})')
+        exception(raise_error, *masks, *arrays)
     return masks
+
+
+def _hermite(position, value0, value1, slope0, slope1):
+    """
+    Return the cubic through *value0* and *value1* at the ends of an interval, with the derivatives *slope0* and *slope1* there.
+
+    Parameters
+    ----------
+    position : array
+        Position in the interval, 0 and 1 at its ends.
+    value0, value1 : array
+        Values at the ends.
+    slope0, slope1 : array
+        Derivatives at the ends, times the width of the interval.
+
+    Returns
+    -------
+    value : array
+    """
+    return value0 + position * (slope0 + position * (3. * (value1 - value0) - 2. * slope0 - slope1 + position * (2. * (value0 - value1) + slope0 + slope1)))
+
+
+def _evaluate_spline(query, x, fun, derivatives=None, dx=0):
+    """
+    Return the spline through *fun* at *query*, or its derivative of order *dx*, the end pieces continued beyond the knots.
+
+    Parameters
+    ----------
+    query : array of shape (nq,)
+        Points.
+    x : array of shape (n,)
+        Knots, sorted.
+    fun : array of shape (n, m)
+        Values at the knots, in columns.
+    derivatives : array of shape (n, m), default=None
+        Derivatives at the knots of a cubic spline (see :func:`_spline_derivatives`), ``None`` for a linear spline.
+    dx : int, default=0
+        Order of the derivative.
+
+    Returns
+    -------
+    value : array of shape (nq, m)
+    """
+    # The interval of a point is the last one starting at or before it, the first or the last one beyond the knots.
+    index = numpy.clip(numpy.searchsorted(x, query, side='right'), 1, x.size - 1)
+    start = x[index - 1]
+    width = x[index] - start
+    inverse_width = numpy.where(width == 0, 0., 1. / numpy.where(width == 0, 1., width))[:, None]
+    position = (query - start)[:, None] * inverse_width
+    value0, value1 = fun[index - 1], fun[index]
+    if derivatives is None:
+        if dx == 0:
+            # The linear spline takes the value at the right end of an interval of zero width.
+            return numpy.where((width == 0)[:, None], value1, value0 + position * (value1 - value0))
+        return (value1 - value0) * inverse_width if dx == 1 else numpy.zeros_like(value0)
+    width = width[:, None]
+    slope0, slope1 = derivatives[index - 1] * width, derivatives[index] * width
+    if dx == 0:
+        return _hermite(position, value0, value1, slope0, slope1)
+    # The cubic is value0 + slope0 t + coefficient2 t^2 + coefficient3 t^3 in the position t, whose derivative with respect to x is the
+    # inverse width.
+    coefficient2, coefficient3 = 3. * (value1 - value0) - 2. * slope0 - slope1, 2. * (value0 - value1) + slope0 + slope1
+    if dx == 1:
+        derivative = slope0 + position * (2. * coefficient2 + 3. * coefficient3 * position)
+    elif dx == 2:
+        derivative = 2. * coefficient2 + 6. * coefficient3 * position
+    else:
+        derivative = 6. * coefficient3 if dx == 3 else numpy.zeros_like(coefficient3)
+    return derivative * inverse_width**dx
+
+
+def interp1d(query, x, fun, method='cubic2'):
+    """
+    Interpolate *fun* along its first axis, the end pieces continued beyond the knots.
+
+    Parameters
+    ----------
+    query : array
+        Points, of any shape.
+    x : array of shape (n,)
+        Knots, sorted. Knots given as a numpy array are fixed, which makes a ``'cubic2'`` spline faster.
+    fun : array of shape (n, ...)
+        Values at the knots.
+    method : str, default='cubic2'
+        ``'linear'``, ``'cubic'`` (C1) or ``'cubic2'`` (C2, not-a-knot), lowered to ``'linear'`` through fewer than 4 knots.
+
+    Returns
+    -------
+    value : array of shape ``query.shape + fun.shape[1:]``
+    """
+    knots = _fixed_knots(x, assume_sorted=True)
+    query, x, fun = (numpy.asarray(array, dtype='f8') for array in (query, x, fun))
+    values = fun.reshape(fun.shape[0], -1)
+    method = _spline_method(method, x.size)
+    derivatives = None if method == 'linear' else _spline_derivatives(x, values, method, knots=knots)
+    return _evaluate_spline(query.ravel(), x, values, derivatives).reshape(query.shape + fun.shape[1:])
 
 
 @register_pytree_node_class
 class Interpolator1D(object):
 
-    """Wrapper for 1D interpolation (along axis 0); use :mod:`interpax` if
-    :mod:`jax` input, else :func:`scipy.interpolate.interp1d`."""
+    """
+    1D interpolation along the first axis of *fun*.
+
+    Parameters
+    ----------
+    x : array of shape (n,)
+        Nodes.
+    fun : array of shape (n, ...)
+        Values at the nodes.
+    k : int, str, default=3
+        Spline order, 1 or 3. Order 3 is the not-a-knot cubic spline. With :mod:`jax` input, ``'linear'``, ``'cubic'`` (C1) or ``'cubic2'``
+        (C2, not-a-knot) may be given instead (see :func:`_spline_method`).
+    interp_x : str, default='lin'
+        ``'log'`` to interpolate in the log10 of *x*.
+    interp_fun : str, default='lin'
+        ``'log'`` to interpolate the log10 of *fun*.
+    extrap : bool, default=False
+        Whether to continue the end pieces beyond the nodes, else return NaN there.
+    assume_sorted : bool, default=False
+        Whether *x* is sorted already.
+    """
 
     def __init__(
         self,
@@ -264,6 +518,7 @@ class Interpolator1D(object):
         self._np = numpy if self._use_jax else np
         self.interp_x = str(interp_x)
         self.interp_fun = str(interp_fun)
+        knots = _fixed_knots(x, assume_sorted=assume_sorted, interp=self.interp_x) if self._use_jax else None
         x = self._np.array(x, dtype='f8')
         fun = self._np.array(fun, dtype='f8')
         self.shape = fun.shape[1:]
@@ -281,23 +536,13 @@ class Interpolator1D(object):
         self._nan_columns = None
         fun = fun.reshape(x.size, -1)
         if self._use_jax:
-            # Same hazard as the scipy branch below, and worse under vmap: interpax's cubic
-            # spline is a banded linear solve, so a NaN anywhere in a column makes that whole
-            # solve NaN -- and the solve's runtime check is batch-wide, so a single bad row NaNs
-            # every row of a vmapped batch. Measured: a cubic Interpolator1D over a batch of two,
-            # one row containing a NaN, returned [nan nan], where `jnp.interp` on the same data
-            # returned [3.4 3.4].
-            #
-            # That is how an unphysical cosmology (w0 + wa >= 1/3, which `exception_or_nan`
-            # correctly NaNs per element) took a whole sampler batch down through
-            # `comoving_radial_distance`, which caches its integral in one of these.
-            #
-            # So sanitise what the solve sees and put the NaN back afterwards, which is exactly
-            # what `_mask_nan` does for scipy -- but column-wise and traceable, so it survives
-            # jit/vmap.
+            # A column holding a NaN is NaN at every point, whatever the method: the spline is built with zeros in place of the NaN, and
+            # __call__ restores the NaN over these columns.
             self._nan_columns = numpy.isnan(fun).any(axis=0)
             fun = numpy.where(numpy.isnan(fun), 0., fun)
-            self._spline = _JAXInterpolator1D(x, fun, method=_interpax_method(k, x.size), extrap=self.extrap, period=None)
+            method = _spline_method(k, x.size)
+            # The spline holds the knots, the values and the derivatives at the knots, None for a linear spline (see _evaluate_spline).
+            self._spline = (x, fun, None if method == 'linear' else _spline_derivatives(x, fun, method, knots=knots))
         else:
             from scipy import interpolate
             # hack: scipy returns NaN for all shape[1] if any is NaN
@@ -316,14 +561,15 @@ class Interpolator1D(object):
                             x,
                             fun,
                             axis=0,
-                            bc_type='natural',
+                            bc_type='not-a-knot',
                             extrapolate=self.extrap,
                         )
 
                         def _spline(x, dx=0):
                             return spline(x, nu=dx)
                 else:
-                    _spline = interpolate.interp1d(x, fun, kind=_scipy_convert_method(_supported_order(k, x.size)), axis=0, bounds_error=False, fill_value='extrapolate' if self.extrap else numpy.nan, assume_sorted=True)
+                    _spline = interpolate.interp1d(x, fun, kind={1: 'linear', 3: 'cubic'}[_supported_order(k, x.size)], axis=0, bounds_error=False,
+                                                   fill_value='extrapolate' if self.extrap else numpy.nan, assume_sorted=True)
 
             self._spline = _spline
 
@@ -337,9 +583,12 @@ class Interpolator1D(object):
         mask_x, = _mask_bounds([x], [(self.xmin, self.xmax)], bounds_error=bounds_error)
         if self.interp_x == 'log':
              x = self._np.log10(x)
-        tmp = self._spline(x, **kwargs)
+        if self._use_jax:
+            tmp = _evaluate_spline(x, *self._spline, **kwargs)
+        else:
+            tmp = self._spline(x, **kwargs)
         if self._nan_columns is not None:
-            # put back what the solve was not allowed to see (see __init__)
+            # The columns that held a NaN are NaN at every point (see __init__).
             tmp = self._np.where(self._nan_columns, self._np.nan, tmp)
         if self.interp_fun == 'log': tmp = 10**tmp
         toret = tmp = tmp if self.extrap else self._np.where(mask_x, tmp.T, self._np.nan).T
@@ -350,23 +599,48 @@ class Interpolator1D(object):
 
     def tree_flatten(self):
         # WARNING: does not preserve key orders in _params
-        children = (self._spline, self.xmin, self.xmax)
-        aux_data = {name: getattr(self, name) for name in ['interp_x', 'interp_fun', '_np', '_use_jax', '_mask_nan', '_nan_columns', 'shape', 'extrap'] if hasattr(self, name)}
+        # The columns that held a NaN (see __init__) are computed from the values, traced under jit, so they are a child rather than aux data.
+        children = (self._spline, self.xmin, self.xmax, self._nan_columns)
+        aux_data = {name: getattr(self, name) for name in ['interp_x', 'interp_fun', '_np', '_use_jax', '_mask_nan', 'shape', 'extrap'] if hasattr(self, name)}
         return children, aux_data
 
     @classmethod
     def tree_unflatten(cls, aux_data, children):
         new = cls.__new__(cls)
         new.__dict__.update(aux_data)
-        new._spline, new.xmin, new.xmax = children
+        new._spline, new.xmin, new.xmax, new._nan_columns = children
         return new
 
 
 @register_pytree_node_class
 class Interpolator2D(object):
 
-    """Wrapper for 2D interpolation; use :mod:`interpax` if :mod:`jax` input,
-    else :func:`scipy.interpolate.interp1d`."""
+    """
+    2D interpolation on a grid.
+
+    Parameters
+    ----------
+    x : array of shape (nx,)
+        Nodes along the first axis.
+    y : array of shape (ny,)
+        Nodes along the second axis.
+    fun : array of shape (nx, ny)
+        Values at the nodes.
+    kx : int, str, default=3
+        Spline order along *x*, as in :class:`Interpolator1D`. With :mod:`jax` input both axes take the lesser of *kx* and *ky*.
+    ky : int, str, default=3
+        Spline order along *y*.
+    interp_x : str, default='lin'
+        ``'log'`` to interpolate in the log10 of *x*.
+    interp_y : str, default='lin'
+        ``'log'`` to interpolate in the log10 of *y*.
+    interp_fun : str, default='lin'
+        ``'log'`` to interpolate the log10 of *fun*.
+    extrap : bool, default=False
+        Whether to continue the end pieces beyond the nodes, else return NaN there.
+    assume_sorted : bool, default=False
+        Whether *x* and *y* are sorted already.
+    """
 
     def __init__(
         self,
@@ -386,6 +660,8 @@ class Interpolator2D(object):
         self.interp_x = str(interp_x)
         self.interp_y = str(interp_y)
         self.interp_fun = str(interp_fun)
+        if self._use_jax:
+            knots_x, knots_y = (_fixed_knots(xx, assume_sorted=assume_sorted, interp=interp) for xx, interp in [(x, self.interp_x), (y, self.interp_y)])
         x, y = (self._np.array(xx, dtype='f8') for xx in (x, y))
         fun = self._np.array(fun, dtype='f8')
         if not assume_sorted:
@@ -403,34 +679,23 @@ class Interpolator2D(object):
         self.extrap = bool(extrap)
         self._nan = None
         if self._use_jax:
-            # interpax takes one method for the pair, so the axes cannot differ: the lesser of
-            # the two is used, and a y axis too short for a cubic takes x down with it. The
-            # alternative is the degenerate solve `_supported_order` exists to avoid, and the
-            # caller's remedy is to give the short axis enough nodes rather than to accept a
-            # linear interpolation along the long one.
-            method = min((_interpax_method(kx, x.size), _interpax_method(ky, y.size)),
-                         key=lambda name: (_SPLINE_METHODS[name], name != 'cubic'))
-            methodx = methody = method
-            # The hazard :class:`Interpolator1D` sanitises, in two dimensions. There the cubic
-            # solve is per column and a NaN costs only its own column; here the tensor-product
-            # solve couples both axes, so one NaN anywhere makes the whole surface NaN -- and
-            # worse, it does not come back as one: interpax's solve carries a runtime check that
-            # RAISES ("a linear solver received non-finite (NaN or inf) input"), which turns a
-            # point a sampler should simply reject into a dead run.
-            #
-            # So the same treatment: sanitise what the solve sees and put the NaN back on the way
-            # out, traceably. Whole-surface rather than column-wise, because that is what the 2D
-            # solve makes of it. Checked after the log, which is what makes a non-positive
-            # spectrum -- an extrapolation that has gone wrong -- take the same path rather than
-            # producing a silent NaN inside the solve.
+            # Both axes take one method, the lesser of the two ('cubic' before 'cubic2'), since the evaluation is bilinear or bicubic. A y
+            # axis too short for a cubic makes the x axis linear too, and the remedy is to give the short axis enough nodes.
+            method = min((_spline_method(kx, x.size), _spline_method(ky, y.size)), key=lambda name: (_SPLINE_METHODS[name], name != 'cubic'))
+            # A surface holding a NaN is NaN at every point: the spline is built with zeros in place of the NaN, and __call__ restores the
+            # NaN everywhere. The check comes after the log, so that it also catches a non-positive value (an extrapolation gone wrong).
             self._nan = numpy.isnan(fun).any()
             fun = numpy.where(numpy.isnan(fun), 0., fun)
-            self._spline = _JAXInterpolator2D(x, y, fun, method=methodx, extrap=self.extrap, period=None)
+            # The spline holds the knots, the values and, for a bicubic, the derivatives at the knots along x, along y and along both.
+            self._spline = (x, y, fun)
+            if method != 'linear':
+                derivative_x = _spline_derivatives(x, fun, method, axis=0, knots=knots_x, ndim=2)
+                self._spline += (derivative_x, _spline_derivatives(y, fun, method, axis=1, knots=knots_y, ndim=2),
+                                 _spline_derivatives(y, derivative_x, method, axis=1, knots=knots_y, ndim=2))
         else:
             from scipy.interpolate import RectBivariateSpline
-            # per axis here, unlike interpax above: scipy takes an order for each, so a short y
-            # axis costs nothing along x. Without it a two-node axis reaches FITPACK, which
-            # refuses it ("(my>ky) failed for hidden my") rather than lowering the order.
+            # Each axis takes its own order here, so a short y axis does not lower the order along x. Without _supported_order, a two-node
+            # axis reaches FITPACK, which refuses it ("(my>ky) failed for hidden my") rather than lowering the order.
             self._spline = RectBivariateSpline(x, y, fun, kx=_supported_order(kx, x.size),
                                                ky=_supported_order(ky, y.size), s=0)
 
@@ -459,10 +724,32 @@ class Interpolator2D(object):
         if self._use_jax:
             _shape = (x.size, y.size)
             if grid:
-                x, y = self._np.meshgrid(x, y, indexing='ij')
-                tmp = self._spline(x.ravel(), y.ravel()).reshape(_shape)
+                x, y = (array.ravel() for array in self._np.meshgrid(x, y, indexing='ij'))
+            knots_x, knots_y, fun = self._spline[:3]
+            # The interval of a point along each axis is the last one starting at or before it, the first or the last one beyond the knots.
+            index_x = numpy.clip(numpy.searchsorted(knots_x, x, side='right'), 1, knots_x.size - 1)
+            index_y = numpy.clip(numpy.searchsorted(knots_y, y, side='right'), 1, knots_y.size - 1)
+            start_x, start_y = knots_x[index_x - 1], knots_y[index_y - 1]
+            width_x, width_y = knots_x[index_x] - start_x, knots_y[index_y] - start_y
+            inverse_width_x = numpy.where(width_x == 0, 0., 1. / numpy.where(width_x == 0, 1., width_x))
+            inverse_width_y = numpy.where(width_y == 0, 0., 1. / numpy.where(width_y == 0, 1., width_y))
+            if len(self._spline) == 3:
+                # The bilinear interpolation is zero in an interval of zero width.
+                weight_y0, weight_y1 = knots_y[index_y] - y, y - start_y
+                tmp = inverse_width_x * inverse_width_y * ((knots_x[index_x] - x) * (weight_y0 * fun[index_x - 1, index_y - 1] + weight_y1 * fun[index_x - 1, index_y])
+                                                           + (x - start_x) * (weight_y0 * fun[index_x, index_y - 1] + weight_y1 * fun[index_x, index_y]))
             else:
-                tmp = self._spline(x, y)
+                derivative_x, derivative_y, derivative_xy = self._spline[3:]
+                position_x, position_y = (x - start_x) * inverse_width_x, (y - start_y) * inverse_width_y
+                # The cubics along y at the two x knots of the interval give the values there and their x derivatives, whose y derivatives
+                # are derivative_xy. The cubic along x through them gives the value.
+                values = [_hermite(position_y, fun[index, index_y - 1], fun[index, index_y], derivative_y[index, index_y - 1] * width_y,
+                                   derivative_y[index, index_y] * width_y) for index in (index_x - 1, index_x)]
+                slopes = [_hermite(position_y, derivative_x[index, index_y - 1], derivative_x[index, index_y], derivative_xy[index, index_y - 1] * width_y,
+                                   derivative_xy[index, index_y] * width_y) * width_x for index in (index_x - 1, index_x)]
+                tmp = _hermite(position_x, *values, *slopes)
+            if grid:
+                tmp = tmp.reshape(_shape)
         else:
             if grid:
                 i_x = self._np.argsort(x)
@@ -474,14 +761,15 @@ class Interpolator2D(object):
                 tmp = self._spline(x, y, grid=False)
         if self.interp_fun == 'log': tmp = 10**tmp
         if self._nan is not None:
-            # what was taken out of the solve, put back: see the constructor
+            # A surface that held a NaN is NaN at every point (see __init__).
             tmp = self._np.where(self._nan, self._np.nan, tmp)
         toret = tmp if self.extrap else self._np.where(mask_x, tmp, self._np.nan)
         return toret.astype(dtype).reshape(toret_shape)
 
     def tree_flatten(self):
         # WARNING: does not preserve key orders in _params
-        children = (self._spline, self.xmin, self.xmax, self.ymin, self.ymax)
+        # Whether the surface held a NaN (see __init__) is computed from the values, traced under jit, so it is a child rather than aux data.
+        children = (self._spline, self.xmin, self.xmax, self.ymin, self.ymax, self._nan)
         aux_data = {
             name: getattr(self, name)
             for name in ['interp_x', 'interp_y', 'interp_fun', '_np', '_use_jax', 'extrap']

@@ -447,9 +447,8 @@ class PowerSpectrumInterpolator1D(_BasePowerSpectrumInterpolator):
 
         interp_order_k : int, str, default=3
             Interpolation order, i.e. degree of smoothing spline along ``k``. With the jax backend
-            a name may be given instead -- ``'linear'``, ``'cubic'`` (C1) or ``'cubic2'`` (C2,
-            what order 3 means) -- see :func:`~cosmoprimo.jax._interpax_method` for what the two
-            cubics cost and where each is the more accurate.
+            a name may be given instead, ``'linear'``, ``'cubic'`` (C1) or ``'cubic2'`` (C2,
+            what order 3 means).
         """
         self._rsigma8sq = 1.
         k, pk = self._prepare(k, pk, interp_k=interp_k, extrap_pk=extrap_pk, extrap_kmin=extrap_kmin, extrap_kmax=extrap_kmax)
@@ -656,10 +655,8 @@ class PowerSpectrumInterpolator2D(_BasePowerSpectrumInterpolator):
 
         interp_order_k : int, str, default=3
             Interpolation order, i.e. degree of smoothing spline along ``k``. With the jax backend
-            a name may be given instead -- ``'linear'``, ``'cubic'`` (C1) or ``'cubic2'`` (C2,
-            what order 3 means) -- see :func:`~cosmoprimo.jax._interpax_method`. interpax takes one
-            method for both axes, so the lesser of ``interp_order_k`` and ``interp_order_z`` is
-            what is used.
+            a name may be given instead, ``'linear'``, ``'cubic'`` (C1) or ``'cubic2'`` (C2,
+            what order 3 means), and both axes take the lesser of ``interp_order_k`` and ``interp_order_z``.
 
         interp_order_z : int, str, default=None
             Interpolation order, i.e. degree of smoothing spline along ``z``.

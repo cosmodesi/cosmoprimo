@@ -504,7 +504,7 @@ def resample_dilated(k, column, query):
     other way, at :math:`k s`), so for :math:`s \ne 1` one end of the query range always falls
     outside the grid: above ``kmax`` when :math:`s < 1`, below ``kmin`` when :math:`s > 1`.
 
-    ``interpax``'s ``extrap=True`` continues the last *cubic* segment there, which over the
+    A spline extrapolated with its end pieces continues the last *cubic* segment there, which over the
     ~25% of the log range the ACE ``h`` box reaches is not a small error: measured over
     h in [0.50041, 0.89957] at z = 0.8 on folps' output grid, the median column's interpolation
     error in ``h`` is 1.1e-05 across the 434 of 480 grid points that are never extrapolated and
@@ -541,7 +541,7 @@ def resample_dilated(k, column, query):
     the window below is what makes the slope estimate stable, the clip is what makes the
     exponential safe, and neither is sufficient alone.
     """
-    import interpax
+    from ..jax import interp1d
 
     # The grid is detached as an abscissa, for the reason spelled out in
     # `FOLPSPTSpectrum2Poles.combine_bias_terms_spectrum3_poles`: an emulated calculator emits it
@@ -553,7 +553,7 @@ def resample_dilated(k, column, query):
     column = jnp.asarray(column)
     query = jnp.asarray(query)
     lnk = jnp.log(k)
-    out = interpax.interp1d(jnp.clip(query, k[0], k[-1]), k, column, method='cubic')
+    out = interp1d(jnp.clip(query, k[0], k[-1]), k, column, method='cubic')
     # ``column`` may carry trailing axes (several columns on the same grid, resampled in one call: linear in them, so the same as one
     # call per column); the query then broadcasts against them
     query = jnp.reshape(query, query.shape + (1,) * (column.ndim - 1))

@@ -1407,7 +1407,7 @@ class FourierEmulator(SectionEmulator):
                 # the C1 cubic, not the C2 one order 3 means: on this grid -- dense in k, short
                 # in z -- it is both cheaper (0.28 ms against 10.5 on a GPU, where the C2 solve is
                 # a kernel launch per system) and more accurate against CLASS (7.7e-4 against
-                # 1.4e-3). See `_interpax_method`.
+                # 1.4e-3). See `_spline_method`.
                 kwargs.setdefault('interp_order_k', 'cubic')
                 kwargs.setdefault('interp_order_z', 'cubic')
 

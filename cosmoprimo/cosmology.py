@@ -1209,16 +1209,15 @@ class Cosmology(BaseCosmoParams):
 
         from .jax import for_cond_loop_numpy
 
-        if use_jax(*params.values()):
+        uses_jax = use_jax(*params.values())
+        if uses_jax:
             from jax import numpy as jnp
-            from .jax import array_types as jax_array_types
             from .jax import for_cond_loop_jax as for_cond_loop
             from jax.lax import cond
         else:
             from .jax import for_cond_loop_numpy as for_cond_loop
             from .jax import cond_numpy as cond
             jnp = np
-            jax_array_types = ()
 
         def _make_float(value):
             return jnp.array(value, dtype='f8')
@@ -1269,7 +1268,7 @@ class Cosmology(BaseCosmoParams):
                                / (4. / constants.c**3 * constants.Stefan_Boltzmann))**(0.25)
 
         def _make_list(li, name):
-            if isinstance(li, (tuple, list, np.ndarray) + jax_array_types):
+            if isinstance(li, (tuple, list, np.ndarray)) or use_jax(li):
                 return list(li)
             raise TypeError('{} must be a list'.format(name))
 
@@ -1476,7 +1475,7 @@ class Cosmology(BaseCosmoParams):
         #m_massive = 0.00017  # Lesgourges et al. 2012
         m_massive = -np.inf  # best to keep same N_ncdm for sampling / emulating
         mask_m = m_ncdm > m_massive
-        if not jax_array_types:
+        if not uses_jax:
             # Fill an array with the non-relativistic neutrino masses
             m_ncdm = m_ncdm[mask_m]#.tolist()
             T_ncdm_over_cmb = T_ncdm_over_cmb[mask_m]#.tolist()

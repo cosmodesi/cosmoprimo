@@ -386,8 +386,109 @@ def test_too_few_nodes_for_a_cubic():
         assert np.allclose(interp2d(x, z), pk, rtol=1e-9)
 
 
+def test_splines_match_scipy():
+    """The jax splines give scipy's values and derivatives, over fixed and traced knots, beyond both ends in 1D."""
+    pytest.importorskip('jax')
+    import jax
+    from jax import numpy as jnp
+    from scipy.interpolate import CubicHermiteSpline, CubicSpline, RectBivariateSpline, interp1d
+    from cosmoprimo.jax import Interpolator1D, Interpolator2D
+
+    rng = np.random.default_rng(42)
+    x, y = np.sort(rng.uniform(0., 2., 40)), np.linspace(-1., 1., 12)  # irregular knots
+    values = np.sin(3. * x)[:, None] * np.cos(2. * y) + 0.1 * rng.normal(size=(x.size, y.size))
+    slopes = np.diff(values, axis=0) / np.diff(x)[:, None]
+    expected = {'linear': interp1d(x, values, axis=0, fill_value='extrapolate'), 'cubic2': CubicSpline(x, values, bc_type='not-a-knot'),
+                'cubic': CubicHermiteSpline(x, values, np.concatenate([slopes[:1], 0.5 * (slopes[:-1] + slopes[1:]), slopes[-1:]]))}
+    xq, options = np.linspace(-0.3, 2.3, 101), dict(extrap=True, assume_sorted=True)
+    for method, spline in expected.items():
+        for dx in ([0] if method == 'linear' else [0, 1, 2]):
+            reference = spline(xq, dx) if dx else spline(xq)
+
+            def evaluate(knots):
+                return Interpolator1D(knots, jnp.asarray(values), k=method, **options)(xq, dx=dx)
+
+            assert np.allclose(evaluate(x), reference, rtol=1e-9, atol=1e-9)
+            assert np.allclose(jax.jit(evaluate)(x), reference, rtol=1e-9, atol=1e-9)
+
+    xq, yq = np.linspace(x[0], x[-1], 31), np.linspace(y[0], y[-1], 21)
+    for order in [1, 3]:
+        reference = RectBivariateSpline(x, y, values, kx=order, ky=order, s=0)(xq, yq)
+
+        def evaluate(knots_x, knots_y):
+            return Interpolator2D(knots_x, knots_y, jnp.asarray(values), kx=order, ky=order, **options)(xq, yq)
+
+        assert np.allclose(evaluate(x, y), reference, rtol=1e-9, atol=1e-9)
+        assert np.allclose(jax.jit(evaluate)(x, y), reference, rtol=1e-9, atol=1e-9)
+
+
+def test_tridiagonal_solver_of_gpus():
+    """The solver of the C2 splines on GPUs, here on any platform: derivatives of scipy for knots of very different widths, and the gradients of jax's own solver."""
+    pytest.importorskip('jax')
+    import jax
+    from jax import numpy as jnp
+    from scipy.interpolate import CubicSpline
+    from cosmoprimo.jax import _cubic2_system, _solve_tridiagonal
+
+    rng = np.random.default_rng(42)
+    for x in [np.linspace(0., 1., 4), np.linspace(0., 1., 33), np.geomspace(1e-4, 10., 300)] + [np.cumsum(10.**rng.uniform(-4., 0., size)) for size in [4, 5, 30, 500]]:
+        values = np.stack([np.sin(8. * x / x[-1]), rng.normal(size=x.size)], axis=1)
+        reference = CubicSpline(x, values, bc_type='not-a-knot')(x, 1)
+        derivatives = _solve_tridiagonal(*(jnp.asarray(array) for array in _cubic2_system(x, values)))
+        assert np.allclose(derivatives, reference, rtol=0., atol=1e-9 * np.abs(reference).max())
+        gradients = [jax.grad(lambda x, values: jnp.sum(solve(*_cubic2_system(x, values))**2), argnums=(0, 1))(jnp.asarray(x), jnp.asarray(values))
+                     for solve in [_solve_tridiagonal, jax.lax.linalg.tridiagonal_solve]]
+        for gradient, reference in zip(*gradients):
+            assert np.allclose(gradient, reference, rtol=0., atol=1e-8 * np.abs(reference).max())
+
+
+def test_splines_match_interpax():
+    """The jax splines give interpax's values, which they replace: linear, C1 and C2 cubics, 1D and 2D, derivatives, beyond both ends,
+    over fixed knots (one product with a matrix for the C2 derivatives) and traced ones (a tridiagonal solve), under jit, vmap and grad."""
+    interpax = pytest.importorskip('interpax')
+    import jax
+    from jax import numpy as jnp
+    from cosmoprimo.jax import interp1d, Interpolator1D, Interpolator2D
+
+    rng = np.random.default_rng(42)
+    x = np.sort(rng.uniform(0., 2., 40))  # irregular knots
+    y = np.linspace(-1., 1., 12)
+    values = np.sin(3. * x)[:, None] * np.cos(2. * y) + 0.1 * rng.normal(size=(x.size, y.size))
+    xq, yq = np.linspace(-0.3, 2.3, 101), np.linspace(-1.2, 1.2, 101)  # beyond both ends
+    tolerance = dict(rtol=1e-9, atol=1e-9)
+    for method in ['linear', 'cubic', 'cubic2']:
+        expected = interpax.interp1d(xq, x, values, method=method, extrap=True)
+        assert np.allclose(interp1d(xq, x, values, method=method), expected, **tolerance)
+        assert np.allclose(jax.jit(lambda knots: interp1d(xq, knots, values, method=method))(x), expected, **tolerance)
+        for dx in [0, 1, 2]:
+            expected = interpax.interp1d(xq, x, values, method=method, derivative=dx, extrap=True)
+            interpolator = Interpolator1D(jnp.asarray(x), jnp.asarray(values), k=method, extrap=True, assume_sorted=True)
+            assert np.allclose(interpolator(xq, dx=dx), expected, **tolerance)
+            traced = jax.jit(lambda knots: Interpolator1D(knots, jnp.asarray(values), k=method, extrap=True, assume_sorted=True)(xq, dx=dx))
+            assert np.allclose(traced(jnp.asarray(x)), expected, **tolerance)
+        expected = interpax.interp2d(xq, yq, x, y, values, method=method, extrap=True)
+        interpolator = Interpolator2D(jnp.asarray(x), jnp.asarray(y), jnp.asarray(values), kx=method, ky=method, extrap=True, assume_sorted=True)
+        assert np.allclose(interpolator(xq, yq, grid=False), expected, **tolerance)
+        traced = jax.jit(lambda knots_x, knots_y: Interpolator2D(knots_x, knots_y, jnp.asarray(values), kx=method, ky=method, extrap=True,
+                                                                 assume_sorted=True)(xq, yq, grid=False))
+        assert np.allclose(traced(jnp.asarray(x), jnp.asarray(y)), expected, **tolerance)
+
+    # the C2 solve over traced knots, batched and differentiated
+    scales = np.array([0.8, 1., 1.3])
+    batched = jax.vmap(lambda scale: interp1d(xq, scale * x, values, method='cubic2'))(scales)
+    expected = np.stack([interpax.interp1d(xq, scale * x, values, method='cubic2', extrap=True) for scale in scales])
+    assert np.allclose(batched, expected, **tolerance)
+    gradient = jax.grad(lambda knots, column: jnp.sum(interp1d(xq, knots, column, method='cubic2')**2), argnums=(0, 1))
+    expected = jax.grad(lambda knots, column: jnp.sum(interpax.interp1d(xq, knots, column, method='cubic2', extrap=True)**2), argnums=(0, 1))
+    for value, reference in zip(gradient(jnp.asarray(x), jnp.asarray(values[:, 0])), expected(jnp.asarray(x), jnp.asarray(values[:, 0]))):
+        assert np.allclose(value, reference, rtol=1e-8, atol=1e-8)
+
+
 if __name__ == '__main__':
 
+    test_splines_match_scipy()
+    test_tridiagonal_solver_of_gpus()
+    test_splines_match_interpax()
     test_power_spectrum()
     test_correlation_function(plot=False)
     test_extrap_1d(plot=False)
