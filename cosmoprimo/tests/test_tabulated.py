@@ -50,7 +50,7 @@ def test_desi():
     z = np.linspace(0, 10, 100)
     if pyccl is not None:
         print('With pyccl')
-        params = {'sigma8': cosmo.sigma8_m, 'Omega_c': cosmo.Omega0_cdm, 'Omega_b': cosmo.Omega0_b, 'h': cosmo.h, 'n_s': cosmo.n_s, 'm_nu': cosmo['m_ncdm'][0], 'm_nu_type': 'single'}
+        params = {'sigma8': cosmo.sigma8_m, 'Omega_c': cosmo.Omega0_cdm, 'Omega_b': cosmo.Omega0_b, 'h': cosmo.h, 'n_s': cosmo.n_s, 'm_nu': cosmo['m_ncdm'][0], 'mass_split': 'single'}
         cosmo_pyccl = pyccl.Cosmology(**params)
         distance_pyccl = cosmo_pyccl.comoving_radial_distance(1. / (1. + z)) * cosmo.h
         assert np.allclose(distance_pyccl, cosmo.comoving_radial_distance(z), rtol=2e-6, atol=1e-10)

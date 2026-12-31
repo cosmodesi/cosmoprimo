@@ -645,7 +645,7 @@ def test_external_pyccl():
     try: import pyccl
     except ImportError: return
     print('With pyccl')
-    params = {'sigma8': 0.8, 'Omega_c': 0.28, 'Omega_b': 0.02, 'h': 0.8, 'n_s': 0.96, 'm_nu': 0.1, 'm_nu_type': 'normal'}
+    params = {'sigma8': 0.8, 'Omega_c': 0.28, 'Omega_b': 0.02, 'h': 0.8, 'n_s': 0.96, 'm_nu': 0.1, 'mass_split': 'normal'}
     cosmo = pyccl.Cosmology(**params)
     print(pyccl.background.growth_rate(cosmo, 1))
     params = {'sigma8': 0.8, 'Omega_cdm': 0.28, 'Omega_b': 0.02, 'h': 0.8, 'n_s': 0.96, 'm_ncdm': 0.1, 'neutrino_hierarchy': 'normal'}
@@ -664,7 +664,7 @@ def benchmark():
     import timeit
     import pyccl
     params = {'sigma8': 0.8, 'Omega_cdm': 0.28, 'Omega_b': 0.02, 'h': 0.8, 'n_s': 0.96, 'm_ncdm': 0.1, 'neutrino_hierarchy': 'normal'}
-    pyccl_params = {'sigma8': 0.8, 'Omega_c': 0.28, 'Omega_b': 0.02, 'h': 0.8, 'n_s': 0.96, 'm_nu': 0.1, 'm_nu_type': 'normal', 'transfer_function': 'boltzmann_class'}
+    pyccl_params = {'sigma8': 0.8, 'Omega_c': 0.28, 'Omega_b': 0.02, 'h': 0.8, 'n_s': 0.96, 'm_nu': 0.1, 'mass_split': 'normal', 'transfer_function': 'boltzmann_class'}
     z = np.linspace(0., 10., 10000)
     z_pk = 1.  # ccl does not support vectorization over scale factor
     k = np.logspace(-4, 2, 500)
@@ -943,11 +943,16 @@ def test_mgcamb(plot=False):
         plt.show()
 
 
+# Amplitude for the comparisons of CLASS and its forks. With sigma8 given instead, their spectra differ by 1.2e-4:
+# the integral for sigma8 in the forks, based on older versions of CLASS, is 6e-5 larger than that of their power spectrum.
+A_S = 2.1e-9
+
+
 def test_axiclass():
 
-    cosmo_class = Cosmology(engine='class')
+    cosmo_class = Cosmology(engine='class', A_s=A_S)
     try:
-        cosmo = Cosmology(engine='axiclass')
+        cosmo = Cosmology(engine='axiclass', A_s=A_S)
     except ImportError:
         return
 
@@ -957,7 +962,7 @@ def test_axiclass():
 
     params = {'scf_potential': 'axion', 'n_axion': 2.6, 'log10_axion_ac': -3.531, 'fraction_axion_ac': 0.1, 'scf_parameters': [2.72, 0.0], 'scf_evolve_as_fluid': False,
               'scf_evolve_like_axionCAMB': False, 'attractor_ic_scf': False, 'compute_phase_shift': False, 'include_scf_in_delta_m': True, 'include_scf_in_delta_cb': True}
-    cosmo = Cosmology(engine='axiclass', **params)
+    cosmo = Cosmology(engine='axiclass', A_s=A_S, **params)
     assert not np.allclose(cosmo_class.get_fourier().pk_interpolator()(k=k, z=z), cosmo.get_fourier().pk_interpolator()(k=k, z=z), atol=0., rtol=1e-4)
     cosmo.comoving_radial_distance(z)
 
@@ -967,9 +972,9 @@ def test_axiclass():
 
 
 def test_mochiclass():
-    cosmo_class = Cosmology(engine='class')
+    cosmo_class = Cosmology(engine='class', A_s=A_S)
     try:
-        cosmo = Cosmology(engine='mochiclass')
+        cosmo = Cosmology(engine='mochiclass', A_s=A_S)
     except ImportError:
         return
 
@@ -979,7 +984,7 @@ def test_mochiclass():
 
     params = {'Omega_Lambda': 0, 'Omega_fld': 0, 'Omega_smg': -1, 'gravity_model': 'brans dicke', 'parameters_smg': [0.7, 50, 1., 1.e-1],
               'skip_stability_tests_smg': 'no', 'a_min_stability_test_smg': 1e-6}
-    cosmo = Cosmology(engine='mochiclass', **params)
+    cosmo = Cosmology(engine='mochiclass', A_s=A_S, **params)
     assert not np.allclose(cosmo_class.get_fourier().pk_interpolator(of='theta_cb')(k=k, z=z), cosmo.get_fourier().pk_interpolator(of='theta_cb')(k=k, z=z), atol=0., rtol=1e-4)
     cosmo.comoving_radial_distance(z)
 
@@ -1055,9 +1060,9 @@ def test_mochiclass():
 
 
 def test_negnuclass():
-    cosmo_class = Cosmology(engine='class')
+    cosmo_class = Cosmology(engine='class', A_s=A_S)
     try:
-        cosmo = Cosmology(engine='negnuclass')
+        cosmo = Cosmology(engine='negnuclass', A_s=A_S)
     except ImportError:
         return
 
@@ -1066,7 +1071,7 @@ def test_negnuclass():
     assert np.allclose(cosmo_class.get_fourier().pk_interpolator()(k=k, z=z), cosmo.get_fourier().pk_interpolator()(k=k, z=z), atol=0., rtol=1e-4)
 
     params = {'m_ncdm': -0.4}
-    cosmo = Cosmology(engine='negnuclass', **params)
+    cosmo = Cosmology(engine='negnuclass', A_s=A_S, **params)
     assert not np.allclose(cosmo_class.get_fourier().pk_interpolator(of='theta_cb')(k=k, z=z), cosmo.get_fourier().pk_interpolator(of='theta_cb')(k=k, z=z), atol=0., rtol=1e-4)
     cosmo.comoving_radial_distance(z)
 
@@ -1081,9 +1086,9 @@ def test_negnuclass():
     plt.show()
 
 def test_decnuclass():
-    cosmo_class = Cosmology(engine='class')
+    cosmo_class = Cosmology(engine='class', A_s=A_S)
     try:
-        cosmo = Cosmology(engine='decnuclass')
+        cosmo = Cosmology(engine='decnuclass', A_s=A_S)
     except ImportError:
         return
 
@@ -1092,15 +1097,15 @@ def test_decnuclass():
     assert np.allclose(cosmo_class.get_fourier().pk_interpolator()(k=k, z=z), cosmo.get_fourier().pk_interpolator()(k=k, z=z), atol=0., rtol=1e-4)
 
     params = {'m_ncdm': 0.4, 'Gamma_ncdm': 1e2}
-    cosmo = Cosmology(engine='decnuclass', **params)
+    cosmo = Cosmology(engine='decnuclass', A_s=A_S, **params)
     assert not np.allclose(cosmo_class.get_fourier().pk_interpolator(of='theta_cb')(k=k, z=z), cosmo.get_fourier().pk_interpolator(of='theta_cb')(k=k, z=z), atol=0., rtol=1e-4)
     cosmo.comoving_radial_distance(z)
 
     from cosmoprimo.fiducial import DESI
     from matplotlib import pyplot as plt
     ax = plt.gca()
-    for Gamma_ncdm in [1e2,1e3,1e4]:
-        params.update(m_ncdm=m_ncdm)
+    for Gamma_ncdm in [1e2, 1e3, 1e4]:
+        params.update(Gamma_ncdm=Gamma_ncdm)
         cosmo = DESI(engine='decnuclass', **params)
         pk = cosmo.get_fourier().pk_interpolator(of='theta_cb')
         ax.loglog(pk.k, pk(pk.k, z=1.))

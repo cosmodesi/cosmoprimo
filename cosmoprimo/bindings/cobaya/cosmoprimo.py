@@ -306,10 +306,11 @@ class cosmoprimo(BoltzmannBase):
             if product[0] == "sigma_R":
                 result = (args[1], args[0], result.T)  # z, r, sigma
             if 'Cl' in product:
-                result = {name: result[name] for name in result.dtype.names}
+                # Copied to numpy arrays: they are rescaled in place in _get_Cl, which jax arrays (engines 'ace', 'ebax') do not allow
+                result = {name: np.array(result[name]) for name in result.dtype.names}
                 if collector.method == 'lensed_cl':
                     tmp = self.cosmo.get_harmonic().lens_potential_cl()
-                    result.update({name: tmp[name] for name in tmp.dtype.names})
+                    result.update({name: np.array(tmp[name]) for name in tmp.dtype.names})
             state[product] = result
         # Prepare derived parameters
         d, d_extra = self._get_derived_all(derived_requested=want_derived)

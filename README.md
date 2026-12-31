@@ -22,10 +22,10 @@ jac = jax.jacfwd(lambda params: DESI(**params, engine='bbks').comoving_radial_di
 jac(dict(omega_cdm=0.25))
 ```
 
-**cosmoprimo** also wraps some emulators, e.g. [capse](https://github.com/CosmologicalEmulators/Capse.jl) for Cls.
+**cosmoprimo** also wraps some emulators, e.g. [jaxcapse](https://github.com/CosmologicalEmulators/jaxcapse) for Cls, with the engine ``'ace'``.
 
 ```
-jac = jax.jacfwd(lambda params: DESI(**params, engine='capse').get_harmonic().lensed_cl()['tt'])
+jac = jax.jacfwd(lambda params: DESI(**params, engine='ace').get_harmonic().lensed_cl()['tt'])
 jac(dict(omega_cdm=0.25))
 ```
 

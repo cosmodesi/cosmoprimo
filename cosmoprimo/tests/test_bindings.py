@@ -8,15 +8,13 @@ def test_cobaya():
 
         params = {'Omega_m': {'prior': {'min': 0.1, 'max': 1.},
                           'ref': {'dist': 'norm', 'loc': 0.3, 'scale': 0.01},
-                          'latex': '\Omega_{m}'}} | {name: float(cosmo[name]) for name in ['omega_b', 'H0', 'A_s', 'n_s', 'tau_reio']}
+                          'latex': r'\Omega_{m}'}} | {name: float(cosmo[name]) for name in ['omega_b', 'H0', 'A_s', 'n_s', 'tau_reio']}
 
         extra_args = {'m_ncdm': list(map(float, cosmo['m_ncdm'])), 'N_ur': float(cosmo['N_ur'])}
 
         if engine == 'isitgr':
-            params['Q1'] = 1.5
-            params['Q2'] = 0.5
-            extra_args.update(parameterization='QD', z_div=1, z_TGR=2, z_tw=0.05,
-                              k_c=0.01, Q3=1.5, Q4=0.5, D1=1, D2=1, D3=1, D4=1)
+            params.update(E11=0.1, E22=0.1)
+            extra_args.update(MG_parameterization='mueta')
         if engine == 'mochiclass':
             params.update(w0={'prior': {'min': -3, 'max': 1}, 'ref': -0.99, 'proposal': 0.1, 'latex': 'w_0', 'drop': True},
                           wa={'prior': {'min': -3, 'max': 2}, 'ref': 0., 'proposal': 0.1, 'latex': 'w_a', 'drop': True},
@@ -40,7 +38,7 @@ def test_cobaya():
 
 
 def test_cobaya2():
-    test = ['camb', 'class', 'capse'][-1:]
+    test = ['camb', 'class', 'ace'][-1:]
 
     if 'camb' in test:
         params = {'logA': {'prior': {'min': 1.61, 'max': 3.91}, 'ref': {'dist': 'norm', 'loc': 3.036, 'scale': 0.001}, 'proposal': 0.001, 'latex': '\\ln(10^{10} A_\\mathrm{s})', 'drop': True},
@@ -93,7 +91,7 @@ def test_cobaya2():
         logpost = model.logposterior(params)
         print(logpost.loglike)
 
-    if 'capse' in test:
+    if 'ace' in test:
         params = {'logA': {'prior': {'min': 1.61, 'max': 3.91}, 'ref': {'dist': 'norm', 'loc': 3.036, 'scale': 0.001}, 'proposal': 0.001, 'latex': '\\ln(10^{10} A_\\mathrm{s})', 'drop': True},
                 'A_s': {'value': 'lambda logA: 1e-10*np.exp(logA)', 'latex': 'A_\\mathrm{s}'},
                 'n_s': {'prior': {'min': 0.8, 'max': 1.2}, 'ref': {'dist': 'norm', 'loc': 0.9649, 'scale': 0.004}, 'proposal': 0.002, 'latex': 'n_\\mathrm{s}'},
@@ -105,7 +103,7 @@ def test_cobaya2():
                 }
         info = {'params': params,
                 'likelihood': {'planck_2018_highl_plik.TTTEEE_lite_native': None, 'act_dr6_lenslike.ACTDR6LensLike': {'lens_only': False, 'variant': 'actplanck_baseline', 'lmax': 4000, 'version': 'v1.2'}},
-                'theory': {'cosmoprimo.bindings.cobaya.cosmoprimo': {'engine': 'capse', 'stop_at_error': True}}}
+                'theory': {'cosmoprimo.bindings.cobaya.cosmoprimo': {'engine': 'ace', 'stop_at_error': True}}}
         from cobaya.model import get_model
         model = get_model(info)
         params = {'logA': 3.057147, 'n_s': 0.9657119, 'H0': 70., 'omega_b': 0.02246306, 'omega_cdm': 0.1184775, 'A_planck': 1.} #, 'nnu': 3.044} #, 'A_planck': 1.}
@@ -116,20 +114,23 @@ def test_cobaya2():
 def test_cosmosis():
 
     import os
+    import tempfile
     import cosmoprimo
 
+    test_dir = os.path.dirname(os.path.abspath(__file__))
     os.environ['COSMOPRIMO_DIR'] = os.path.dirname(os.path.dirname(cosmoprimo.__file__))
     print(os.environ['COSMOPRIMO_DIR'])
     from cosmosis.main import run_cosmosis
     for engine in ['class', 'camb', 'isitgr']:
-        with open('cosmosis_config.ini', 'r') as file:
+        with open(os.path.join(test_dir, 'cosmosis_config.ini'), 'r') as file:
             config = file.read()
-        config = config.replace('engine = class', 'engine = {}'.format(engine))
-        tmp_fn = 'tmp.ini'
-        with open(tmp_fn, 'w') as file:
-            file.write(config)
-        run_cosmosis(tmp_fn)
-        os.remove(tmp_fn)
+        config = config.replace('engine = class', f'engine = {engine}')
+        config = config.replace('values = cosmosis_values.ini', f'values = {test_dir}/cosmosis_values.ini')
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_fn = os.path.join(tmp_dir, 'config.ini')
+            with open(tmp_fn, 'w') as file:
+                file.write(config)
+            run_cosmosis(tmp_fn)
 
 
 if __name__ == '__main__':

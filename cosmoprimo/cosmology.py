@@ -867,7 +867,7 @@ def get_engine(engine):
             from .emulators import ace
         elif engine.endswith(('.h5', '.hdf5', '.npy', '.npz')) or os.path.exists(path):
             # a trained emulator, by path: Cosmology(engine='my_emulator.npy') should behave
-            # exactly like Cosmology(engine='capse') -- a dictionary of arrays is a training
+            # exactly like Cosmology(engine='ace') -- a dictionary of arrays is a training
             # artifact, not a usable cosmology
             from cosmoprimo.emulators import read_engine
 

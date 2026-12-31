@@ -91,3 +91,6 @@ class IsitgrEngine(CambEngine):
     def _set_camb(self):
         import isitgr
         self.camb = isitgr
+        if not self['use_BZ_Mass_form']:
+            # The public versions of isitgr (up to 1.6.6) do not know these parameters
+            self._ignored_params = ('use_BZ_Mass_form', 'mu_kinf_BZmass', 'lambda_a_BZmass', 'lambda_dS_BZmass')

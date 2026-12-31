@@ -48,6 +48,8 @@ class CambEngine(BaseEngine):
 
     """Engine for the Boltzmann code CAMB."""
     name = 'camb'
+    #: Parameters of the engine that are not passed to its code
+    _ignored_params = ()
 
     def __init__(self, *args, **kwargs):
         # Big thanks to https://github.com/LSSTDESC/CCL/blob/master/pyccl/boltzmann.py!
@@ -116,7 +118,7 @@ class CambEngine(BaseEngine):
             # set_matter_power sets high_precision=True, changing Cls at the 1e-3 level
 
             # Remove base_params that are treated afterwards
-            for name in ['use_ppf', 'modes', 'T_ncdm_over_cmb', 'N_ur', 'm_ncdm', 'reionization_width', 'sigma8']:
+            for name in ['use_ppf', 'modes', 'T_ncdm_over_cmb', 'N_ur', 'm_ncdm', 'reionization_width', 'sigma8', *self._ignored_params]:
                 base_params.pop(name, None)
 
             all_params = self._extra_params | base_params
