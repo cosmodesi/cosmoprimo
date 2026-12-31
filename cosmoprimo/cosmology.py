@@ -1038,7 +1038,7 @@ class Cosmology(BaseCosmoParams):
         (accessed as ``cosmo['Omega_ncdm']``/``cosmo['omega_ncdm']``)
         will always provide the total energy density of neutrinos (single value).
         The pivot scale ``k_pivot`` is in :math:`\mathrm{Mpc}^{-1}`.
-        If 'non_linear' is required, we recommend "mead" for class and camb matching.
+        If 'non_linear' is required, we recommend "mead2020" (HMcode-2020) for class and camb matching.
 
         Parameters
         ----------

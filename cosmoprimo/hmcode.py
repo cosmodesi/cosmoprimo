@@ -12,6 +12,7 @@ Mead et al. (2015), https://arxiv.org/abs/1505.07833
 
 import numpy as np
 
+from .jax import numpy as jnp
 from .jax import numpy_jax, odeint, Interpolator1D
 
 
@@ -459,3 +460,36 @@ def hmcode2020_ratio(fourier, engine):
     k, z, pk = fourier.table(non_linear=False, of='delta_m')
     pk_cb = fourier.table(non_linear=False, of='delta_cb')[-1]
     return HMcode2020(engine)(k, z, pk, pk_cb=pk_cb) / pk
+
+
+def hmcode2020_ratio_from_contrasts(k, z, contrasts, engine):
+    r"""
+    The matter :math:`P_\mathrm{nl} / P_\mathrm{lin}` of HMcode2020, as :func:`hmcode2020_ratio`, from linear density contrasts.
+
+    Parameters
+    ----------
+    k : array (nk,)
+        Wavenumbers [h/Mpc].
+    z : array (nz,)
+        Redshifts.
+    contrasts : dict
+        Density contrasts 'delta_m' and 'delta_cb', for a unit curvature perturbation, of shape (nk, nz).
+    engine : BaseEngine
+        For the background parameters and the primordial power spectrum.
+
+    Returns
+    -------
+    ratio : array (nk, nz)
+    """
+    factor = (2. * np.pi**2 * engine.get_primordial().pk_k(k) / (k * engine['h'])**3)[:, None]
+    pk, pk_cb = (factor * contrasts[name]**2 for name in ['delta_m', 'delta_cb'])
+    return HMcode2020(engine)(k, z, pk, pk_cb=pk_cb) / pk
+
+
+def interpolate_hmcode2020_ratio(ratio, h, k, z):
+    r"""
+    Return the ratio of the non-linear to the linear power spectrum at wavenumbers ``k`` in :math:`\mathrm{Mpc}^{-1}`, 1 beyond its last redshift.
+    The interpolator ``ratio`` is a function of wavenumber in :math:`h/\mathrm{Mpc}` and :math:`1 + z`.
+    """
+    values = ratio(jnp.clip(k / h, ratio.xmin, ratio.xmax), jnp.broadcast_to(1. + z, k.shape), grid=False)
+    return jnp.where(1. + z > ratio.ymax, 1., values)

@@ -24,8 +24,8 @@ from ebax.thermodynamics import helium_fraction
 
 from .cosmology import BaseEngine, BaseSection, BaseBackground, CosmologyInputError, CosmologyComputationError, _compute_rs_cosmomc, _GROWTH_ZMAX
 from .eisenstein_hu import Primordial
-from .emulators.cosmology import _Table
-from .hmcode import HMcode2020
+from .emulators.cosmology import _get_table
+from .hmcode import hmcode2020_ratio_from_contrasts, interpolate_hmcode2020_ratio
 from .interpolator import PowerSpectrumInterpolator2D
 from . import constants, utils
 from .jax import jax, exception, exception_or_nan, use_jax, Interpolator1D, Interpolator2D
@@ -67,15 +67,6 @@ def _get_engine(model, nk, kmin, kmax, tolerance, precision, clip, ellmax=None, 
         engine = ebax.EbaxEngine(dict(fiducial), k=get_wavenumbers(nk, kmin, kmax), ellmax=ellmax, model=model, tolerance=tolerance, precision=precision, clip=clip,
                                  variations=None if variations is None else [dict(variation) for variation in variations], lensing=lensing, sampling=Sampling(**dict(sampling)))
         return engine, jax.jit(functools.partial(engine, harmonic=False)), jax.jit(engine.get_harmonic)
-
-
-def _interpolate_ratio(ratio, h, k, z):
-    r"""
-    Return the ratio of the non-linear to the linear power spectrum at wavenumbers ``k`` in :math:`\mathrm{Mpc}^{-1}`, 1 beyond its last redshift.
-    The interpolator ``ratio`` is a function of wavenumber in :math:`h/\mathrm{Mpc}` and :math:`1 + z`.
-    """
-    values = ratio(jnp.clip(k / h, ratio.xmin, ratio.xmax), jnp.broadcast_to(1. + z, k.shape), grid=False)
-    return jnp.where(1. + z > ratio.ymax, 1., values)
 
 
 @functools.lru_cache(maxsize=16)
@@ -243,15 +234,6 @@ class EbaxEngine(BaseEngine):
                 violation = self.violations['ebax_domain']
                 exception_or_nan(violation, violation > 0., error)  # ebax gives nan when jax traces the parameters
         return self._solution
-
-    def _get_hmcode_ratio(self, contrasts, z):
-        """
-        Return the ratio of the non-linear to the linear matter power spectrum of HMcode-2020, of shape ``(len(self._k_hmcode), len(z))``,
-        from the density contrasts 'delta_m' and 'delta_cb', for a unit curvature perturbation, of the same shape.
-        """
-        factor = (2. * np.pi**2 * self.get_primordial().pk_k(self._k_hmcode) / (self._k_hmcode * self['h'])**3)[:, None]
-        pk, pk_cb = (factor * contrasts[name]**2 for name in ['delta_m', 'delta_cb'])
-        return HMcode2020(self)(self._k_hmcode, z, pk, pk_cb=pk_cb) / pk
 
 
 def _get_density(background, name, z):
@@ -486,7 +468,7 @@ class Fourier(BaseSection):
                     inside = Interpolator1D(k_ebax, self._contrasts[name], interp_x='log', extrap=True)(k_hmcode)
                     beyond = extrapolate(k_hmcode, k_ebax, self._contrasts[name].T).T
                     contrasts[name] = jnp.where(k_hmcode[:, None] > k_ebax[-1], beyond, inside)
-                ratio = Interpolator1D(self._engine._k_hmcode, self._engine._get_hmcode_ratio(contrasts, self._z), interp_x='log', extrap=True)
+                ratio = Interpolator1D(self._engine._k_hmcode, hmcode2020_ratio_from_contrasts(self._engine._k_hmcode, self._z, contrasts, self._engine), interp_x='log', extrap=True)
                 self._non_linear_ratio = ratio(jnp.clip(self._k, ratio.xmin, ratio.xmax))
             pk = pk * self._non_linear_ratio
         return self._k, self._z, pk
@@ -531,15 +513,6 @@ class Fourier(BaseSection):
         return self.sigma8_z(0., of='delta_cb')
 
 
-def _get_table(harmonic, spectra, names, ellmax):
-    r"""Return the table of the spectra ``names`` of the section ``harmonic`` up to ``ellmax``, relative to ``ellmax_cl`` if negative; those that are not in ``spectra`` are 0."""
-    if ellmax < 0:
-        ellmax = harmonic.ellmax_cl + 1 + ellmax
-    if ellmax > harmonic.ellmax_cl:
-        raise CosmologyInputError(f'Spectra are calculated up to ellmax_cl = {harmonic.ellmax_cl}; here ellmax = {ellmax}')
-    return _Table({'ell': np.arange(ellmax + 1)} | {name: spectra[name][:ellmax + 1] if name in spectra else jnp.zeros(ellmax + 1) for name in names})
-
-
 class Harmonic(BaseSection):
     r"""
     Power spectra of the CMB, without units, from ebax, up to ``ellmax_cl``: dictionaries of arrays that start at :math:`\ell = 0`.
@@ -559,8 +532,8 @@ class Harmonic(BaseSection):
         if engine['non_linear']:
             z = np.geomspace(1., 11., 17) - 1.  # non-linear corrections are neglected beyond z = 10
             contrasts = solution.fourier.transfer_functions(engine._k_hmcode * engine['h'], z)
-            ratio = Interpolator2D(engine._k_hmcode, 1. + z, engine._get_hmcode_ratio(contrasts, z), interp_x='log', interp_y='log')
-            boost = jax.tree_util.Partial(_interpolate_ratio, ratio, engine['h'])  # function of wavenumbers in 1/Mpc and redshifts
+            ratio = Interpolator2D(engine._k_hmcode, 1. + z, hmcode2020_ratio_from_contrasts(engine._k_hmcode, z, contrasts, engine), interp_x='log', interp_y='log')
+            boost = jax.tree_util.Partial(interpolate_hmcode2020_ratio, ratio, engine['h'])  # function of wavenumbers in 1/Mpc and redshifts
         self._spectra = engine._get_harmonic(solution, boost=boost)
 
     def unlensed_cl(self, ellmax=-1):

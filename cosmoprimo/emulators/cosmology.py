@@ -48,7 +48,7 @@ section). Then register it in ``_SECTIONS``. Nothing else in the package needs t
 
 import numpy as np
 
-from cosmoprimo.cosmology import Cosmology, BaseEngine, DefaultBackground
+from cosmoprimo.cosmology import Cosmology, BaseEngine, CosmologyInputError, DefaultBackground
 from cosmoprimo.jax import numpy as jnp, numpy_jax
 
 # aliased: in this module `Emulator` is the user-facing entry point below,
@@ -236,6 +236,15 @@ class _Table(dict):
             return super().__getitem__(name)
         # a slice or a boolean mask applies to every column, as it would to a structured array
         return type(self)({key: value[name] for key, value in self.items()})
+
+
+def _get_table(harmonic, spectra, names, ellmax):
+    r"""Return the table of the spectra ``names`` of the section ``harmonic`` up to ``ellmax``, relative to ``ellmax_cl`` if negative; those that are not in ``spectra`` are 0."""
+    if ellmax < 0:
+        ellmax = harmonic.ellmax_cl + 1 + ellmax
+    if ellmax > harmonic.ellmax_cl:
+        raise CosmologyInputError(f'Spectra are calculated up to ellmax_cl = {harmonic.ellmax_cl}; here ellmax = {ellmax}')
+    return _Table({'ell': np.arange(ellmax + 1)} | {name: spectra[name][:ellmax + 1] if name in spectra else jnp.zeros(ellmax + 1) for name in names})
 
 
 def _get_basis(basis):
@@ -780,7 +789,8 @@ def _cosmology_from_state(state):
 # the emulator: the nodes are the truth the fit is only as good as, and an under-resolved node is
 # an error no budget removes. `non_linear` and `ellmax_cl` are cosmoprimo calculation parameters (set like
 # any other); the rest are raw engine precision knobs, forwarded through `extra_params`.
-_LENSING_PARAMS = {'camb': dict(non_linear='mead2016'), 'class': dict(non_linear='hmcode')}
+# HMcode-2020 for all engines ('hmcode' is HMcode-2016 in cosmoprimo; CLASS < 3.3 runs HMcode-2016 whatever is asked, and warns).
+_LENSING_PARAMS = {engine: dict(non_linear='mead2020') for engine in ['camb', 'class', 'ebax', 'discoeb']}
 _LENS_POTENTIAL_EXTRA_PARAMS = {
     'camb': dict(lens_output_margin=1250, lens_potential_accuracy=4,
                  AccuracyBoost=1, lSampleBoost=1, lAccuracyBoost=1),
@@ -805,7 +815,7 @@ def with_harmonic_precision(cosmo, of=('lensed_cl',), ellmax=None):
 
     * ``lensing``: without it, ``lensed_cl`` and ``lens_potential_cl`` are not computed at all and
       the getters raise.
-    * a non-linear matter power (``mead2016`` / ``hmcode``): the default settings under-resolve
+    * a non-linear matter power (HMcode-2020, ``mead2020``): the default settings under-resolve
       the deflection power that lensing is applied with.
     * for the lensing potential, the reconstruction accuracy boost, and CAMB's internal
       :math:`\ell` reach raised to at least 4000.

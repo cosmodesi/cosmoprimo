@@ -1,116 +1,85 @@
-r"""Cosmological calculation with the differentiable Einstein-Boltzmann solver DISCO-EB.
+r"""
+Engine for the differentiable Einstein-Boltzmann solver DISCO-EB (version 2), and DISCO-CMB for the spectra of the CMB.
 
-DISCO-EB (`github.com/ohahn/DISCO-EB <https://github.com/ohahn/DISCO-EB>`_) is a linear
-Einstein-Boltzmann solver written in JAX, a module of the DISCO-DJ framework.  It is
-autodifferentiable, and solves the synchronous-gauge Boltzmann hierarchy for photons, massless
-and (one degenerate family of) massive neutrinos, cold dark matter, baryons and a quintessence
-dark-energy fluid, together with a RECFAST (or MB95) thermal history.
+DISCO-EB solves the linear perturbations of photons, massless and massive neutrinos, cold dark matter, baryons and a :math:`(w_{0}, w_{a})`
+dark energy fluid, with a RECFAST thermal history. DISCO-CMB projects its sources to give the unlensed and lensed spectra of the CMB, and
+that of the lensing potential. Non-linear corrections are those of HMcode-2020. All these quantities are differentiable with respect to
+the cosmological parameters, in forward mode (``jax.jacfwd``) and in reverse mode (``jax.grad``). In reverse mode, ``jax.jit`` must sit
+outside the derivative: ``jax.jit(jax.grad(f))``, not ``jax.grad(jax.jit(f))``.
+
+The solves run in kernels that are compiled for NVIDIA GPUs, AMD GPUs or CPUs, according to the environment variable ``MODAX_TARGET``
+('cuda', 'hip' or 'cpu'). The background and the primordial spectrum, which do not call DISCO-EB, run on any device.
 
 References
 ----------
 Hahn et al. 2024, https://arxiv.org/abs/2311.03291
-https://github.com/ohahn/DISCO-EB
-
-Note
-----
-DISCO-EB requires ``jax``, ``diffrax``, ``equinox``, ``jaxtyping``, ``jax_cosmo`` and ``lineax``,
-and 64-bit precision (``jax_enable_x64``, which :mod:`cosmoprimo.jax` already turns on).  It is
-developed for, and by far fastest on, GPU platforms; on CPU the JIT compilation of the (stiff,
-vmapped) perturbation solver is slow and memory-hungry.
-
-Only the *linear* matter power spectrum is produced (DISCO-EB has no non-linear module and does
-not compute CMB anisotropies), so the :class:`Harmonic` section is not available and
-``non_linear`` must be turned off.
-
-Differentiability
------------------
-DISCO-EB is autodifferentiable, and the engine keeps the whole ``parameters -> P(k)`` chain
-traceable, so derivatives / Jacobians of the matter power spectrum w.r.t. the cosmological
-parameters are obtained with cosmoprimo's standard jax pattern::
-
-    import jax
-    from cosmoprimo import Cosmology
-
-    def pk(params):
-        return Cosmology(**params, engine='discoeb').get_fourier().table(of='delta_m')[2]
-
-    jax.jacfwd(pk)(dict(Omega_cdm=0.25, Omega_b=0.05, h=0.677, A_s=2.1e-9, n_s=0.968))
-
-DISCO-EB's *internal* splines (its thermal history, neutrino background, ...) are simply traced
-through as part of the differentiable solve; they are never exposed.  On the cosmoprimo side the
-power spectrum is handed to cosmoprimo's own :class:`~cosmoprimo.PowerSpectrumInterpolator2D`,
-which is itself jax-friendly, so the quantities built on it --
-:meth:`Fourier.pk_interpolator`, :meth:`Fourier.sigma_rz`, ``sigma8`` -- are differentiable too,
-exactly as for the other jax-friendly engines.  Only :class:`Thermodynamics` and :class:`Transfer`
-post-process DISCO-EB's output with ``numpy.interp`` and are therefore evaluated concretely.
-As for the values themselves, differentiating requires DISCO-EB's (heavy) perturbation solve to be
-JIT-compiled.
+https://github.com/cosmo-sims/DISCO-EB
+https://github.com/cosmo-sims/DISCO-CMB
 """
 
+import contextlib
+import functools
 import warnings
 
 import numpy as np
 
 from .cosmology import (BaseEngine, BaseSection, DefaultBackground, CosmologyInputError,
                         CosmologyComputationError, _compute_rs_cosmomc)
-from .interpolator import PowerSpectrumInterpolator1D, PowerSpectrumInterpolator2D
-from . import utils
-from .jax import exception
+from .eisenstein_hu import Primordial
+from .emulators.cosmology import _get_table
+from .hmcode import hmcode2020_ratio_from_contrasts, interpolate_hmcode2020_ratio
+from .interpolator import PowerSpectrumInterpolator2D
+from . import constants, utils
+from .jax import numpy as jnp
+from .jax import jax, exception, use_jax, interp1d, Interpolator1D, Interpolator2D, Partial
 
 
-#: DISCO-EB output variables and their index in the state vector returned by
-#: ``discoeb.perturbations.evolve_perturbations`` (see
-#: ``discoeb.perturbations.convert_to_output_variables``).  ``theta_*`` variables are the
-#: velocity divergences divided by the conformal Hubble rate :math:`\theta / (a H)`, which is the
-#: normalisation :mod:`cosmoprimo` uses (so that :math:`P_{\theta\theta} = f^{2} P_{\delta\delta}`).
-DISCOEB_VARIABLES = {
-    'eta': 0, 'eta_prime': 1, 'h_prime': 2, 'alpha': 3,
-    'delta_m': 4, 'theta_m': 5,
-    'delta_cb': 6, 'theta_cb': 7,
-    'delta_c': 8, 'theta_c': 9,
-    'delta_b': 10, 'theta_b': 11,
-    'delta_g': 12, 'theta_g': 13,
-    'delta_ur': 14, 'theta_ur': 15,
-    'delta_ncdm': 16, 'theta_ncdm': 17,
-    'delta_fld': 18, 'theta_fld': 19,
-}
-
-#: Names of the perturbed quantities the :class:`Fourier` (and :class:`Transfer`) sections accept
-#: as ``of``, mapped to the DISCO-EB state-vector index.
-_OF_TO_INDEX = {name: index for name, index in DISCOEB_VARIABLES.items()
-                if name.startswith(('delta_', 'theta_'))}
-
-# Atomic masses (in atomic mass units), for the helium nucleon -> mass fraction conversion
-# (same convention as CAMB's camb.bbn).
+# Atomic masses of H and He4, in atomic mass units, which convert the helium nucleon fraction to the mass fraction (as in camb.bbn).
 _M_H = 1.00782503207
 _M_HE4 = 4.00260325413
 
-# Standard (instantaneous-decoupling) neutrino-to-photon temperature ratio.
+# The standard neutrino-to-photon temperature ratio, which DISCO-EB assumes.
 _TNU_OVER_TCMB_STANDARD = (4. / 11.)**(1. / 3.)
 
-#: DISCO-EB's quintessence equations of motion (Ballesteros & Lesgourgues 2010, eqs. 3.5-3.6)
-#: contain a ``cs2_DE / (1 + w_DE)`` term that is ``0 / 0`` for a pure cosmological constant
-#: (``w0_fld = -1``, cosmoprimo's default): the density perturbation starts at zero (it is
-#: proportional to ``1 + w_DE``) so the ratio is finite but the solver only sees ``inf * 0 = nan``
-#: and then rejects every single ODE step.  Offsetting ``w_DE_0`` by this small amount removes the
-#: singularity.  Because the offset is *constant* it shifts ``w_DE`` without changing
-#: ``dw_DE0 / dw0_fld = 1``, so autodiff w.r.t. ``w0_fld`` is unaffected; the induced change in the
-#: background is ``O(3 * eps * ln(1/a)) ~ 1e-5`` at ``a = 1e-3`` and entirely negligible for
-#: ``w0_fld > -1``.
-_ONE_PLUS_W_EPS = 1e-6
+# The offset of DISCO-EB's w_DE_0. Its dark energy fluid equations divide by 1 + w, which is zero for w0_fld = -1: the offset keeps the
+# fluid away from it. It leaves the derivative with respect to w0_fld unchanged, and changes the matter power spectrum by about 5e-5. With
+# a smaller offset (1e-6), the solve of this derivative runs out of steps at large k, and returns wrong values.
+_ONE_PLUS_W_EPS = 1e-4
 
+# The extra parameters that set DISCO-EB's model settings.
+_MODEL_SETTINGS = {'lmaxg': 'LMAX_G', 'lmaxgp': 'LMAX_POL', 'lmaxr': 'LMAX_NR', 'lmaxnu': 'LMAX_NU', 'nqmax': 'NQMAX'}
 
-def _yhe_from_yp(Yp):
-    r"""Convert the BBN helium *nucleon* fraction :math:`Y_{p}` to the helium *mass* fraction."""
-    return -Yp * _M_HE4 / (-Yp * _M_HE4 + 4. * Yp * _M_H - 4. * _M_H)
+# The extra parameters passed to DISCO-EB's solve_eb.
+_SOLVER_SETTINGS = ['rtol', 'atol', 'first_step', 'max_steps', 'thermo_weight', 'split_derivatives']
+
+# The quantities kept by the solve of the thermodynamics, on a fine grid of scale factors.
+_THERMODYNAMICS_NAMES = ('tau', 'opacity', 'xe', 'Tmat', 'aH', 'rho_b', 'rho_g')
+
+# The redshifts of the reionization, tabulated to find that of a given optical depth, and those of the integral that gives the optical depth.
+_Z_REIO = np.linspace(0., 40., 161)
+_Z_REIO_DEPTH = np.linspace(0., 60., 2401)
+
+# The fiducial cosmology that shapes the grids of DISCO-CMB, close to Planck's.
+_CMB_FIDUCIAL = dict(Omega_m=0.3144, Omega_b=0.04939, H_0=67.32, A_s=2.1e-9, n_s=0.966, T_cmb=2.7255, Y_He=0.2454, N_eff=3.046, z_re=7.7)
+
+# The lensed spectra up to a multipole depend on the lensing potential at larger ones: the number of these.
+_ELL_MARGIN = 3000
+
+# The largest wavenumber of the lensing potential, and that above which it is extrapolated, in 1/Mpc, up to the last multipole of DISCO-CMB's
+# default grid. They are proportionally larger for larger multipoles.
+_K_MAX_LENSING, _K_MAX_LENSING_SOLVED = 20., 6.
+
+# The redshift beyond which the non-linear corrections to the lensing potential are neglected.
+_Z_MAX_LENSING_RATIO = 10.
+
+# The redshift window in which the recombination and the baryon drag are searched for.
+_Z_SEARCH = (100., 5000.)
 
 
 def yhe_bbn(omega_b, N_eff=3.044, tau_neutron=880.3):
     r"""
-    Primordial helium mass fraction from Big Bang Nucleosynthesis.
-
-    Uses the PArthENoPE fitting formulae of the Planck 2015 papers (as implemented in
-    ``camb.bbn.BBN_fitting_parthenope``), for a neutron lifetime of ``tau_neutron``.
+    Return the primordial helium mass fraction from the PArthENoPE fit to Big Bang Nucleosynthesis of the Planck 2015 papers
+    (as ``camb.bbn.BBN_fitting_parthenope``).
 
     Parameters
     ----------
@@ -118,8 +87,7 @@ def yhe_bbn(omega_b, N_eff=3.044, tau_neutron=880.3):
         Physical baryon density :math:`\Omega_{b} h^{2}`.
 
     N_eff : float, default=3.044
-        Effective number of relativistic species; the fit is expressed in terms of
-        :math:`\Delta N_\mathrm{eff}` relative to 3.046.
+        Effective number of relativistic species.
 
     tau_neutron : float, default=880.3
         Neutron lifetime, in seconds.
@@ -129,606 +97,533 @@ def yhe_bbn(omega_b, N_eff=3.044, tau_neutron=880.3):
     YHe : float
         Primordial helium mass fraction.
     """
+    # The fit is written in Delta N_eff relative to 3.046.
     delta_neff = N_eff - 3.046
     Yp = (0.2311 + 0.9502 * omega_b - 11.27 * omega_b**2
           + delta_neff * (0.01356 + 0.008581 * omega_b - 0.1810 * omega_b**2)
           + delta_neff**2 * (-0.0009795 - 0.001370 * omega_b + 0.01746 * omega_b**2))
     Yp *= (tau_neutron / 880.3)**0.728
-    return _yhe_from_yp(Yp)
+    # Yp is the helium nucleon fraction, converted here to the mass fraction.
+    return -Yp * _M_HE4 / (-Yp * _M_HE4 + 4. * Yp * _M_H - 4. * _M_H)
 
 
 def _import_discoeb():
-    """Import DISCO-EB (and jax), raising a helpful error if it is not installed."""
+    """Return the DISCO-EB (version 2) module."""
     try:
-        import jax
-        import jax.numpy as jnp
-        from discoeb.background import evolve_background
-        from discoeb.perturbations import (evolve_perturbations, evolve_perturbations_batched,
-                                           get_power)
+        import discoeb
+        from discoeb import solve_eb  # noqa: F401, the version 2 interface
     except ImportError as exc:
-        raise CosmologyInputError(
-            'Could not import DISCO-EB; please install it with '
-            '"pip install cosmoprimo[discoeb]" (or, directly, '
-            '"pip install git+https://github.com/dforero0896/DISCO-EB.git@master"). '
-            'It requires jax, diffrax, equinox, jaxtyping, jax_cosmo and lineax. '
-            'Original error: {}'.format(exc)) from exc
-    # DISCO-EB requires double precision; cosmoprimo.jax already sets this, but be defensive.
-    if not jax.config.jax_enable_x64:
-        jax.config.update('jax_enable_x64', True)
-    return jax, jnp, evolve_background, evolve_perturbations, evolve_perturbations_batched, get_power
+        raise CosmologyInputError('Could not import DISCO-EB (version >= 2); install it with "pip install cosmoprimo[discoeb]", '
+                                  f'and see doc/user/building.rst for the versions of CUDA. Original error: {exc}') from exc
+    return discoeb
 
 
-#: Compiled-function cache.  ``jax.jit`` caches on the *jitted callable object*, so rebuilding the
-#: wrapper for every engine -- which is what constructing many :class:`Cosmology` instances does,
-#: e.g. a finite-difference or ``jax.jacfwd`` sweep -- would recompile every time (each DISCO-EB
-#: compile is ~10-15 s on CPU).  Keying on the static settings plus the solver callables lets all
-#: engines with the same settings share one compilation; the callables are in the key so that a
-#: monkeypatched/stubbed DISCO-EB can never pick up a real compiled function.
-_JIT_CACHE = {}
+def _import_discocmb():
+    """Return the DISCO-CMB module."""
+    try:
+        import discocmb
+    except ImportError as exc:
+        raise CosmologyInputError(f'Could not import DISCO-CMB; install it with "pip install cosmoprimo[discoeb]". Original error: {exc}') from exc
+    return discocmb
 
 
-def _discoeb_background_jit(evolve_background, thermo_module, num_thermo, rtol, atol):
-    """Return a jitted ``evolve_background`` for the given (static) thermal-history settings."""
-    import jax
-
-    key = ('background', evolve_background, thermo_module, int(num_thermo), float(rtol),
-           float(atol))
-    if key not in _JIT_CACHE:
-        def background(param):
-            return evolve_background(param=param, thermo_module=thermo_module,
-                                     num_thermo=num_thermo, rtol=rtol, atol=atol)
-
-        _JIT_CACHE[key] = jax.jit(background)
-    return _JIT_CACHE[key]
-
-
-def _discoeb_solve_jit(evolve_background, evolve_perturbations, evolve_perturbations_batched,
-                       *, nk, Nmnu, lmaxg, lmaxgp, lmaxr, lmaxnu, nqmax,
-                       rtol, atol, max_steps, pcoeff, icoeff, dcoeff, factormax, factormin,
-                       thermo_module, num_thermo, bg_rtol, bg_atol, batched, batch_size):
+def _get_reionization(z, z_reio, helium_fraction, xe=0.):
     r"""
-    Build a jitted function computing the DISCO-EB perturbations.
-
-    The returned callable takes the (differentiable) dictionary of DISCO-EB cosmological
-    parameters ``param``, the array of output scale factors ``aexp_out`` and the (differentiable)
-    wavenumber bounds ``kmin``, ``kmax`` (in :math:`\mathrm{Mpc}^{-1}`), and returns
-    ``(kmodes, y)``, where ``kmodes`` has shape ``(nk,)`` and ``y`` the perturbations, of shape
-    ``(nk, len(aexp_out), 20)``.  All of ``param``, ``aexp_out``, ``kmin`` and ``kmax`` are traced,
-    so the whole solve is autodifferentiable (DISCO-EB's headline feature); only the solver
-    settings above are compile-time constants.
-
-    The jitted callable is cached (see :data:`_JIT_CACHE`) so that engines sharing the same static
-    settings reuse a single compilation.
+    Return the electrons freed by reionization, per hydrogen nucleus, as in DISCO-EB and CAMB, for ``helium_fraction`` helium nuclei per hydrogen
+    nucleus, and ``xe`` free electrons left by recombination.
     """
-    import jax
 
-    key = ('solve', evolve_background, evolve_perturbations, evolve_perturbations_batched,
-           nk, Nmnu, lmaxg, lmaxgp, lmaxr, lmaxnu, nqmax, rtol, atol, max_steps, pcoeff, icoeff,
-           dcoeff, factormax, factormin, thermo_module, num_thermo, bg_rtol, bg_atol, batched,
-           batch_size)
-    if key in _JIT_CACHE:
-        return _JIT_CACHE[key]
+    def step(x):
+        return 0.5 * (1. + jnp.tanh(x))
 
-    def solve(param, aexp_out, kmin, kmax):
-        param = dict(param)
-        # ``Nmnu`` is a count, hence a compile-time (static) constant of the traced function.
-        param['Nmnu'] = Nmnu
-        param = evolve_background(param=param, thermo_module=thermo_module, num_thermo=num_thermo,
-                                  rtol=bg_rtol, atol=bg_atol)
-        common = dict(kmin=kmin, kmax=kmax, num_k=nk, aexp_out=aexp_out,
-                      lmaxg=lmaxg, lmaxgp=lmaxgp, lmaxr=lmaxr, lmaxnu=lmaxnu, nqmax=nqmax,
-                      rtol=rtol, atol=atol, pcoeff=pcoeff, icoeff=icoeff, dcoeff=dcoeff,
-                      factormax=factormax, factormin=factormin, max_steps=max_steps)
-        if batched:
-            y, kmodes = evolve_perturbations_batched(param=param, batch_size=batch_size, **common)
-        else:
-            y, kmodes, _ = evolve_perturbations(param=param, **common)
-        return kmodes, y
+    first = step(((1. + z_reio)**1.5 - (1. + z)**1.5) / (0.75 * jnp.sqrt(1. + z_reio)))
+    return ((1. + helium_fraction - xe) * first + helium_fraction * step((3.5 - z) / 0.5)) * jnp.clip(z_reio, 0., 1.)
 
-    _JIT_CACHE[key] = jax.jit(solve)
-    return _JIT_CACHE[key]
+
+@contextlib.contextmanager
+def _extend_discocmb(ellmax):
+    """
+    Context in which the wavenumbers of DISCO-CMB, which are constants of its modules, are those that the spectra up to multipole ``ellmax`` need,
+    and in which its projection tables take less memory. It gives the ratio of the largest wavenumber of the temperature and polarization to
+    DISCO-CMB's default.
+    """
+    _import_discocmb()
+    from discocmb.grids import _grids
+    from discocmb.sources import _component
+    # The projection onto multipole ell reads the wavenumbers up to (ell + 2500) / chi_star. The lensed spectra need the unlensed ones 900 multipoles further.
+    factor = max((ellmax + 900. + 2500.) / (_grids.L_MAX + 2500.), 1.)
+    kmax = factor * _component.K_MAX_CMB
+    default_projection_tables = _grids.projection_tables
+
+    def projection_tables(ells, k, tau, *args):
+        # DISCO-CMB needs several times the size of the tables, tens of GB, to build them: we build them for a few multipoles at a time, in the memory of the host.
+        bessel, bessel_e = np.empty((len(k), len(ells), 3, len(tau))), np.empty((len(k), len(ells), len(tau)))
+        for start in range(0, len(ells), 16):
+            index = slice(start, start + 16)
+            bessel[:, index], bessel_e[:, index] = default_projection_tables(ells[index], k, tau, *args)
+        return bessel, bessel_e
+
+    values = {(_component, 'K_MAX_CMB'): kmax, (_grids, 'K_MAX_CMB'): kmax, (_grids, 'LENSING_MODES'): np.geomspace(kmax, factor * _K_MAX_LENSING, 32)[1:],
+              (_grids, 'projection_tables'): projection_tables}
+    defaults = {(module, name): getattr(module, name) for module, name in values}
+    try:
+        for (module, name), value in values.items():
+            setattr(module, name, value)
+        yield factor
+    finally:
+        for (module, name), value in defaults.items():
+            setattr(module, name, value)
+
+
+@functools.lru_cache(maxsize=4)
+def _get_grid(ellmax, lensing, nk):
+    """
+    Return the wavenumbers, scale factors and projection tables of DISCO-CMB for spectra up to multipole ``ellmax``, lensed if ``lensing``.
+    The steps in wavenumber are inversely proportional to ``nk``.
+    """
+    discoeb, discocmb = _import_discoeb(), _import_discocmb()
+    from discocmb.grids import _grids
+    # DISCO-CMB's default multipoles, in steps of 40 from 260 on, extended to ellmax. The larger ones only serve the lensing.
+    ells = np.append(_grids.ELL_NODES[_grids.ELL_NODES < 2620], np.arange(2620, ellmax, 40))
+    ell_last = ellmax
+    if lensing:
+        ell_last = ellmax + _ELL_MARGIN
+        ells = np.append(ells, np.arange(max(ellmax, 2620), ell_last, 80))
+    with _extend_discocmb(ellmax) as factor, jax.ensure_compile_time_eval():  # also when the engine is first called in a function that jax is tracing
+        fiducial = discoeb.LCDM.from_density_parameters(**_CMB_FIDUCIAL)
+        k = _grids.solve_modes(_grids.k_grid(fiducial, n=nk, mode='ode', k_min=_grids.K_MIN, k_max=_grids.K_MAX_CMB))
+        # The steps of these wavenumbers increase in the damping tail, up to the period of the acoustic oscillations, 2 pi / r_s = 0.04 / Mpc: we limit them.
+        step = 0.005 * 128 / nk
+        start = np.flatnonzero((np.diff(k) > step) & (k[:-1] > 0.1))[0]
+        k = np.append(k[:start], np.linspace(k[start], k[-1], int(np.ceil((k[-1] - k[start]) / step)) + 1))
+        # Derivatives need double precision.
+        return discocmb.Grid.from_fiducial(fiducial, k_values=k, ells=np.append(ells[ells < ell_last], ell_last),
+                                           extrapolate_above=factor * _K_MAX_LENSING_SOLVED, dtype=jnp.float64)
+
+
+def _get_spectra(sources, grid, cosmology, primordial, ratio, lensing):
+    r"""
+    Return the spectra of the CMB, without units, as dictionaries: unlensed, and lensed if ``lensing``.
+
+    Parameters
+    ----------
+    sources : array of shape (1, 7, nk, na)
+        Sources of DISCO-CMB, from DISCO-EB's solve.
+
+    grid : discocmb.Grid
+        Grid of the sources.
+
+    cosmology : discoeb.Model
+        Cosmology of DISCO-EB.
+
+    primordial : dict
+        ``A_s``, ``n_s``, ``alpha_s``, ``beta_s``, ``k_pivot`` (in :math:`\mathrm{Mpc}^{-1}`) and ``h``.
+
+    ratio : Interpolator2D, default=None
+        Ratio of the non-linear to the linear matter power spectrum, which multiplies the spectrum of the lensing potential where it is
+        calculated with the Limber approximation.
+
+    lensing : bool
+        Whether to calculate the lensed spectra.
+    """
+    discocmb = _import_discocmb()
+
+    def get_primordial(k):
+        lnk = jnp.log(k / primordial['k_pivot'])
+        return primordial['A_s'] * jnp.exp((primordial['n_s'] - 1. + primordial['alpha_s'] / 2. * lnk + primordial['beta_s'] / 6. * lnk**2) * lnk)
+
+    transfers = discocmb.transfer_functions(sources, grid)
+    if ratio is not None:
+        # The redshift at each distance of the grid: the conformal time is the last of the sources.
+        tau = sources[0, -1, 0]
+        z = 1. / jnp.interp(tau[-1] - (grid.tau_save[-1] - grid.tau_save), tau, grid.a_save) - 1.
+        transfers = transfers._replace(limber=transfers.limber * interpolate_hmcode2020_ratio(ratio, primordial['h'], grid.operators.k_chi, z))
+    cl = discocmb.cmb_power_spectrum(transfers, cosmology, primordial=get_primordial)[0]
+    unlensed = {name: getattr(cl, name)[0] for name in ['tt', 'te', 'ee', 'pp']}
+    if not lensing:
+        return unlensed, None
+    cl = discocmb.lensed_spectra(cl, grid)
+    return unlensed, {name: getattr(cl, name)[0].at[:2].set(0.) for name in ['tt', 'te', 'ee', 'bb']}
+
+
+def _cumulative_simpson(values, step):
+    """Return the cumulative integral of *values*, sampled with a uniform *step* on an odd number of nodes, at every other node."""
+    increments = step / 3. * (values[:-2:2] + 4. * values[1:-1:2] + values[2::2])
+    return jnp.concatenate([jnp.zeros(1, dtype=increments.dtype), jnp.cumsum(increments)])
+
+
+def _depth_to_today(values, step):
+    """
+    Return the integral of *values* from each other node to the last one (today), sampled as in :func:`_cumulative_simpson`. It is
+    accumulated from the last node, so that the late-time depths do not come from the difference of two large numbers.
+    """
+    increments = step / 3. * (values[:-2:2] + 4. * values[1:-1:2] + values[2::2])
+    return jnp.concatenate([jnp.cumsum(increments[::-1])[::-1], jnp.zeros(1, dtype=increments.dtype)])
+
+
+def _get_matter_contrasts(values):
+    """Return the density contrasts of cold dark matter and baryons, and of all matter, from the quantities of DISCO-EB."""
+    rho_cb = values['rho_c'] + values['rho_b']
+    delta_rho_cb = values['rho_c'] * values['delta_c'] + values['rho_b'] * values['delta_b']
+    delta_cb = delta_m = delta_rho_cb / rho_cb
+    if 'rho_nu' in values:
+        delta_m = (delta_rho_cb + values['delta_rho_nu']) / (rho_cb + values['rho_nu'])
+    return {'delta_cb': delta_cb, 'delta_m': delta_m}
 
 
 class DISCOEBEngine(BaseEngine):
     r"""
-    Engine for the differentiable Einstein-Boltzmann solver DISCO-EB.
+    Engine for the differentiable Einstein-Boltzmann solver DISCO-EB (version 2), and DISCO-CMB for the spectra of the CMB.
 
-    DISCO-EB solves for the linear matter (and photon, neutrino, dark-energy) perturbations,
-    from which the matter power spectrum is built.  It supports the standard
-    :math:`\Lambda\mathrm{CDM}` model extended with a :math:`(w_{0}, w_{a})` quintessence dark
-    energy fluid, spatial curvature and one family of ``N_ncdm`` *degenerate* massive neutrinos.
+    It supports :math:`\Lambda\mathrm{CDM}` with a :math:`(w_{0}, w_{a})` dark energy fluid, spatial curvature and ``N_ncdm`` massive
+    neutrinos of the same mass. A fluid is solved when ``w0_fld != -1`` or ``wa_fld != 0``, or when either is traced by jax. Its equation of
+    state cannot cross :math:`w = -1`: such a cosmology raises a :class:`CosmologyInputError`, or gives NaN spectra when traced.
 
-    Extra parameters (precision / solver settings), passed as e.g.
-    ``Cosmology(engine='discoeb', nk=512, rtol=1e-4)``:
+    Reionization is that of CAMB, for the optical depth ``tau_reio``. It is neglected in the matter power spectra. The only non-linear
+    model is ``non_linear='mead2020'``.
 
-    - ``nk`` (int, default=400): number of wavenumbers, log-spaced between ``kmin`` and ``kmax``.
-    - ``kmin``, ``kmax`` (float, default=1e-4 and ``kmax_pk``): wavenumber range, in
-      :math:`h/\mathrm{Mpc}` (internally converted to :math:`\mathrm{Mpc}^{-1}`).
-    - ``z`` (array, default=``z_pk``): redshifts at which the power spectrum is computed.
-    - ``thermo_module`` (str, default='RECFAST'): thermal history module, 'RECFAST', 'MB95'.
-    - ``num_thermo`` (int, default=1024): number of thermal-history sampling points.
-    - ``rtol``, ``atol`` (float, default=1e-3): perturbation ODE solver tolerances.
-    - ``bg_rtol``, ``bg_atol`` (float, default=1e-5, 1e-7): background/thermal ODE tolerances.
-    - ``lmaxg``, ``lmaxgp``, ``lmaxr`` (int, default=11): photon temperature / polarization and
-      massless-neutrino Boltzmann hierarchy truncation.
-    - ``lmaxnu`` (int, default=8), ``nqmax`` (int, default=3): massive-neutrino hierarchy
-      truncation and number of momentum bins.
-    - ``max_steps`` (int, default=2048): maximum number of ODE solver steps.
-    - ``batched`` (bool, default=False): use the batched solver (recommended on GPU).
-    - ``batch_size`` (int, default=16): number of modes per batch, if ``batched``.
-    - ``YHe`` (float, default=None): primordial helium mass fraction; if ``None``, taken from the
-      cosmology's ``YHe`` parameter (computed from BBN consistency if it is ``'BBN'``).
+    Its extra (precision) parameters are, e.g. ``Cosmology(engine='discoeb', extra_params=dict(nk=512))``:
+
+    - ``nk`` (int, default=400): number of wavenumbers, log-spaced in :math:`\mathrm{Mpc}^{-1}`.
+    - ``kmin``, ``kmax`` (float, default=1e-4 and ``kmax_pk``): wavenumber range, in :math:`h/\mathrm{Mpc}`, covered for any :math:`h` in
+      ``h_range``.
+    - ``h_range`` (tuple, default=(0.2, 1.)): the wavenumbers of DISCO-EB must be fixed numbers, in :math:`\mathrm{Mpc}^{-1}`, while
+      :math:`h` may be traced: they range from ``kmin * h_range[0]`` to ``kmax * h_range[1]``.
+    - ``z`` (array, default=``z_pk``): redshifts of the power spectrum, to which 0 is added.
+    - ``num_thermo`` (int, default=2049): number of scale factors of the thermal history, log-spaced from DISCO-EB's start to today.
+    - ``nk_cmb`` (int, default=128): sampling of the sources of the CMB, whose steps in wavenumber are inversely proportional to it.
+    - ``rtol``, ``atol``, ``first_step``, ``max_steps``, ``thermo_weight``, ``split_derivatives`` (default=None, DISCO-EB's defaults):
+      settings of the solve, see ``discoeb.solve_eb``.
+    - ``lmaxg``, ``lmaxgp``, ``lmaxr``, ``lmaxnu``, ``nqmax`` (int, default=None, DISCO-EB's defaults): truncation of the photon
+      temperature, photon polarization, massless neutrino and massive neutrino hierarchies, and number of momentum bins of the massive
+      neutrinos.
+    - ``YHe`` (float, default=None): primordial helium mass fraction. If ``None``, the cosmology's ``YHe`` (from BBN if 'BBN').
+
+    The kernels are compiled when they are first used, which takes minutes, most of all for derivatives: one for each set of parameters
+    that jax traces. Those for NVIDIA GPUs are kept on disk; those for CPUs, selected with the environment variable ``MODAX_TARGET=cpu``, are
+    compiled again in each session. On a GPU, jax should not preallocate the memory, which the kernels also need: set
+    ``XLA_PYTHON_CLIENT_PREALLOCATE=false`` before jax starts.
 
     References
     ----------
     Hahn et al. 2024, https://arxiv.org/abs/2311.03291
-    https://github.com/ohahn/DISCO-EB
+    https://github.com/cosmo-sims/DISCO-EB
     """
     name = 'discoeb'
 
-    #: Extra (precision) parameters and their default values.
     _default_extra_params = dict(
-        nk=400, kmin=1e-4, kmax=None, z=None,
-        thermo_module='RECFAST', num_thermo=1024,
-        rtol=1e-3, atol=1e-3, bg_rtol=1e-5, bg_atol=1e-7,
-        lmaxg=11, lmaxgp=11, lmaxr=11, lmaxnu=8, nqmax=3,
-        max_steps=16384, pcoeff=0.25, icoeff=0.80, dcoeff=0.0,
-        factormax=20.0, factormin=0.3,
-        batched=False, batch_size=16, YHe=None)
+        nk=400, kmin=1e-4, kmax=None, h_range=(0.2, 1.), z=None, num_thermo=2049, nk_cmb=128,
+        rtol=None, atol=None, first_step=None, max_steps=None, thermo_weight=None, split_derivatives=None,
+        lmaxg=None, lmaxgp=None, lmaxr=None, lmaxnu=None, nqmax=None, YHe=None)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-
-        # --- Extra (precision) parameters, with defaults ---
-        extra = dict(self._default_extra_params)
-        extra.update(self._extra_params)
-        self._extra_params = extra
-        for name in ['nk', 'num_thermo', 'lmaxg', 'lmaxgp', 'lmaxr', 'lmaxnu', 'nqmax',
-                     'max_steps', 'batch_size']:
-            extra[name] = int(extra[name])
-        for name in ['rtol', 'atol', 'bg_rtol', 'bg_atol', 'pcoeff', 'icoeff', 'dcoeff',
-                     'factormax', 'factormin', 'kmin']:
-            extra[name] = float(extra[name])
-        if extra['kmax'] is None:
-            extra['kmax'] = float(self['kmax_pk'])
-        else:
-            extra['kmax'] = float(extra['kmax'])
+        self._extra_params = extra = {**self._default_extra_params, **self._extra_params}
+        # The settings are static: they key the compiled kernels.
+        for name in ['nk', 'nk_cmb', 'num_thermo', 'max_steps'] + list(_MODEL_SETTINGS):
+            if extra[name] is not None:
+                extra[name] = int(extra[name])
+        for name in ['kmin', 'rtol', 'atol', 'first_step', 'thermo_weight']:
+            if extra[name] is not None:
+                extra[name] = float(extra[name])
+        if extra['split_derivatives'] is not None:
+            extra['split_derivatives'] = bool(extra['split_derivatives'])
+        extra['kmax'] = float(self['kmax_pk'] if extra['kmax'] is None else extra['kmax'])
+        extra['h_range'] = tuple(float(value) for value in extra['h_range'])
         if extra['kmin'] >= extra['kmax']:
-            raise CosmologyInputError(
-                'discoeb: kmin ({}) must be smaller than kmax ({})'.format(
-                    extra['kmin'], extra['kmax']))
-        if extra['batched'] and extra['nk'] % extra['batch_size']:
-            raise CosmologyInputError(
-                'discoeb: nk ({}) must be a multiple of batch_size ({}) when batched'.format(
-                    extra['nk'], extra['batch_size']))
+            raise CosmologyInputError(f'discoeb: kmin ({extra["kmin"]}) must be smaller than kmax ({extra["kmax"]})')
+        if not 0. < extra['h_range'][0] < extra['h_range'][1]:
+            raise CosmologyInputError(f'discoeb: h_range ({extra["h_range"]}) must be increasing and positive')
+        # Simpson's rule takes an odd number of nodes.
+        extra['num_thermo'] += 1 - extra['num_thermo'] % 2
+        # non_linear is a string parameter, hence always concrete.
+        if self['non_linear'] and self['non_linear'] != 'mead2020':
+            raise CosmologyInputError(f"The non-linear model of engine discoeb is 'mead2020'; here {self['non_linear']!r}")
 
-        # --- Reject / warn about unsupported features ---
-        # ``non_linear`` is a string parameter (always concrete): DISCO-EB is linear-only.
-        if self['non_linear']:
-            raise CosmologyInputError(
-                '{} is a linear-only solver; it cannot compute the non-linear power spectrum '
-                '(non_linear={}). Please set non_linear=False.'.format(
-                    self.__class__.__name__, self['non_linear']))
-
-        def warn(N_ncdm, m_ncdm, alpha_s, beta_s, T_ncdm_over_cmb):
+        def warn(N_ncdm, m_ncdm, T_ncdm_over_cmb, h):
             name = self.__class__.__name__
-            if N_ncdm > 1:
-                m_ncdm = np.asarray(m_ncdm, dtype='f8')
-                if not np.allclose(m_ncdm, m_ncdm[0], rtol=1e-3):
-                    warnings.warn(
-                        '{} treats the {} massive neutrinos as a single degenerate family of '
-                        'mean mass {:.4g} eV (sum {:.4g} eV); non-degenerate masses are not '
-                        'supported.'.format(name, N_ncdm, m_ncdm.mean(), m_ncdm.sum()))
-            if np.any(np.abs(np.asarray(T_ncdm_over_cmb, dtype='f8')
-                            / _TNU_OVER_TCMB_STANDARD - 1.) > 0.02):
-                warnings.warn(
-                    '{} assumes the standard neutrino temperature T_ncdm = (4/11)^(1/3) T_cmb; '
-                    'the requested T_ncdm_over_cmb={} departs from it.'.format(
-                        name, T_ncdm_over_cmb))
-            if alpha_s:
-                warnings.warn('{} does not implement running of the spectral index; '
-                              'alpha_s={} is ignored.'.format(name, alpha_s))
-            if beta_s:
-                warnings.warn('{} does not implement running of the running; '
-                              'beta_s={} is ignored.'.format(name, beta_s))
+            if N_ncdm > 1 and not np.allclose(m_ncdm, m_ncdm[0], rtol=1e-3):
+                warnings.warn(f'{name} treats the {N_ncdm} massive neutrinos as a single family of mean mass {np.mean(m_ncdm):.4g} eV '
+                              f'(sum {np.sum(m_ncdm):.4g} eV); different masses are not supported.')
+            if np.any(np.abs(np.asarray(T_ncdm_over_cmb) / _TNU_OVER_TCMB_STANDARD - 1.) > 0.02):
+                warnings.warn(f'{name} assumes the standard neutrino temperature T_ncdm = (4/11)^(1/3) T_cmb; the requested '
+                              f'T_ncdm_over_cmb={T_ncdm_over_cmb} departs from it.')
+            if not extra['h_range'][0] <= h <= extra['h_range'][1]:
+                warnings.warn(f'{name}: h={h} is outside h_range={extra["h_range"]}, so the power spectrum does not cover the wavenumbers '
+                              f'from kmin={extra["kmin"]} to kmax={extra["kmax"]} h/Mpc; widen h_range.')
+
         exception(warn, self['N_ncdm'], self['m_ncdm'] if self['N_ncdm'] else [0.],
-                  self['alpha_s'], self['beta_s'],
-                  self['T_ncdm_over_cmb'] if self['N_ncdm'] else [_TNU_OVER_TCMB_STANDARD])
+                  self['T_ncdm_over_cmb'] if self['N_ncdm'] else [_TNU_OVER_TCMB_STANDARD], self['h'])
 
-        # --- First guess for A_s (exact if sigma8 was requested: DISCO-EB P(k) is linear in A_s) ---
+        # The first guess of A_s is exact if sigma8 is given, since the spectrum is linear in A_s.
         self._A_s = self._get_A_s_fid()
-
-        # --- Compile the DISCO-EB cosmological parameters ---
-        self._discoeb_params = self._get_discoeb_params()
-
-        # --- Redshift grid ---
-        # keep the extra parameters serialisable (state dict / write-to-disk): an array ``z``
-        # provided by the user is stored as a plain list.
-        if extra['z'] is not None:
-            extra['z'] = [float(zz) for zz in np.asarray(extra['z'], dtype='f8').ravel()]
-        z = extra['z']
-        if z is None:
-            z = np.asarray(self['z_pk'], dtype='f8')
-        z = np.unique(np.asarray(z, dtype='f8'))
-        if not np.any(z == 0.):
-            z = np.unique(np.concatenate([[0.], z]))
-        self._z_pk = z
-
-        # --- Lazy caches for the (expensive) DISCO-EB computations ---
-        self._discoeb_bg = None
-        self._discoeb_pert = None
-
-    def _get_discoeb_params(self):
-        r"""
-        Map the :class:`Cosmology` parameters to DISCO-EB's input parameter dictionary.
-
-        Notes
-        -----
-        DISCO-EB's ``Omegam`` is the cold dark matter + baryon density (massive neutrinos are
-        accounted for separately, through ``mnu`` and ``Nmnu``), ``Neff`` is the number of
-        *massless* neutrino species (so that ``Neff + Nmnu = N_eff``), and ``H0`` is in
-        :math:`\mathrm{km}/\mathrm{s}/\mathrm{Mpc}`.
-
-        ``w_DE_0`` is offset by :data:`_ONE_PLUS_W_EPS` to stay away from the ``1 + w_DE = 0``
-        singularity of DISCO-EB's quintessence equations (see the note there), which is what makes
-        the default ``w0_fld = -1`` models solvable.
-        """
         N_ncdm = int(self['N_ncdm'])
-        m_ncdm_tot = self['m_ncdm_tot'] if N_ncdm else 0.
-        # DISCO-EB models a single degenerate massive family of Nmnu neutrinos of mass mnu each.
-        Nmnu = N_ncdm
-        mnu = m_ncdm_tot / Nmnu if Nmnu else 0.
-        # Number of massless species: DISCO-EB adds one relativistic d.o.f. per massive species.
-        # NB: values are kept as-is (not cast to ``float``) so that they may be jax tracers, which
-        # is what makes the engine differentiable w.r.t. the cosmological parameters.
-        Neff = self['N_eff'] - Nmnu
-
-        YHe = self._extra_params.get('YHe', None)
+        YHe = extra['YHe']
         if YHe is None:
             YHe = self['YHe']
             if isinstance(YHe, str):  # 'BBN'
                 YHe = yhe_bbn(self['omega_b'], N_eff=self['N_eff'])
+        # The dark energy fluid is solved unless the cosmology is known to have a cosmological constant.
+        w0_fld, wa_fld = self['w0_fld'], self['wa_fld']
+        self._fluid = use_jax(w0_fld, wa_fld, tracer_only=True) or not (w0_fld == -1. and wa_fld == 0.)
+        self._massive = N_ncdm > 0
+        # DISCO-EB's parameters, kept as given (jax tracers included, which makes the spectra differentiable), for its
+        # Model.from_density_parameters. Its Omega_m is cold dark matter + baryons (the massive neutrinos are N_mnu and m_nu) and its N_eff
+        # the number of massless species (each massive species counts as one). The primordial spectrum, which the solve does not read, is
+        # applied by the engine: A_s and n_s are placeholders, without derivative.
+        self._discoeb_params = dict(Omega_m=self['Omega_cdm'] + self['Omega_b'], Omega_b=self['Omega_b'], H_0=self['H0'],
+                                    Omega_k=self['Omega_k'], T_cmb=self['T_cmb'], Y_He=YHe, N_eff=self['N_eff'] - N_ncdm, A_s=1., n_s=1.)
+        if self._massive:
+            self._discoeb_params.update(N_mnu=float(N_ncdm), m_nu=self['m_ncdm_tot'] / N_ncdm)
+        if self._fluid:
+            self._discoeb_params.update(w_DE_0=w0_fld + _ONE_PLUS_W_EPS, w_DE_a=wa_fld, cs2_DE=self['cs2_fld'])
+            # 1 + w runs linearly in a, from 1 + w_DE_0 + w_DE_a early on to 1 + w_DE_0 today: it must keep its sign.
+            one_plus_w_today = 1. + self._discoeb_params['w_DE_0']
+            self._crosses_minus_one = one_plus_w_today * (one_plus_w_today + wa_fld) <= 0.
+            if not use_jax(self._crosses_minus_one, tracer_only=True) and self._crosses_minus_one:
+                raise CosmologyInputError(f'{self.__class__.__name__} solves a single dark energy fluid, whose equation of state cannot '
+                                          f'cross w = -1; w0_fld={w0_fld} and wa_fld={wa_fld} do. Use the class engine (PPF) for this '
+                                          'cosmology.')
 
-        return dict(
-            Omegam=self['Omega_cdm'] + self['Omega_b'],
-            Omegab=self['Omega_b'],
-            w_DE_0=self['w0_fld'] + _ONE_PLUS_W_EPS,
-            w_DE_a=self['wa_fld'],
-            cs2_DE=self['cs2_fld'],
-            Omegak=self['Omega_k'],
-            A_s=self._A_s,
-            n_s=self['n_s'],
-            H0=self['H0'],
-            Tcmb=self['T_cmb'],
-            YHe=YHe,
-            Neff=Neff,
-            Nmnu=Nmnu,
-            mnu=mnu,
-            k_p=self['k_pivot'])
+        # The redshifts of the power spectrum, ascending, with 0. A redshift array given by the user is stored as a list, so that the extra
+        # parameters stay serialisable.
+        if extra['z'] is not None:
+            extra['z'] = np.asarray(extra['z'], dtype='f8').ravel().tolist()
+        self._z_pk = np.unique(np.concatenate([[0.], np.asarray(self['z_pk'] if extra['z'] is None else extra['z'], dtype='f8')]))
+        # The wavenumbers, in 1/Mpc, fixed numbers whatever h.
+        self._kmodes = np.geomspace(extra['kmin'] * extra['h_range'][0], extra['kmax'] * extra['h_range'][1], extra['nk'])
+        # The DISCO-EB solutions are computed when first needed.
+        self._thermodynamics = None
+        self._perturbations = None
+        self._z_reio = None
 
-    def _get_kgrid(self):
-        r"""Return the ``(kmin, kmax)`` wavenumber bounds in :math:`\mathrm{Mpc}^{-1}`."""
-        h = self['h']  # may be a jax tracer; kept as-is for differentiability
-        # cosmoprimo k is in h/Mpc; DISCO-EB k is in 1/Mpc:  k[1/Mpc] = k[h/Mpc] * h
-        return self._extra_params['kmin'] * h, self._extra_params['kmax'] * h
+    def _get_cosmology(self, **params):
+        """Return the cosmology of DISCO-EB, with the additional parameters ``params``."""
+        discoeb = _import_discoeb()
+        model = {(False, False): discoeb.LCDM, (True, False): discoeb.LCDM_MNU,
+                 (False, True): discoeb.W0WACDM, (True, True): discoeb.W0WACDM_MNU}[self._massive, self._fluid]
+        extra = self._extra_params
+        model_settings = {setting: extra[name] for name, setting in _MODEL_SETTINGS.items() if extra[name] is not None}
+        # The massive neutrino settings are only those of a model with massive neutrinos.
+        if not self._massive:
+            model_settings = {name: value for name, value in model_settings.items() if name not in ['LMAX_NU', 'NQMAX']}
+        try:
+            return model.with_settings(**model_settings).from_density_parameters(**self._discoeb_params, **params)
+        except ValueError as exc:
+            raise CosmologyInputError(f'{self.__class__.__name__}: {exc}') from exc
 
-    def get_discoeb_background(self):
+    def _solve(self, cosmology, kmodes, a, names, **kwargs):
+        """
+        Return DISCO-EB's quantities *names*, of shape (len(names), nk, na), at the wavenumbers *kmodes* (1/Mpc) and increasing scale factors *a*.
+        Other arguments are those of ``discoeb.solve_eb``.
+        """
+        from modax.device import target
+        if target == 'cuda' and jax.default_backend() != 'gpu':
+            raise CosmologyComputationError(f'DISCO-EB compiles its solves for an NVIDIA GPU, but jax runs on {jax.default_backend()}. To run them on '
+                                            'the CPU, set the environment variable MODAX_TARGET=cpu before starting python.')
+        settings = {name: self._extra_params[name] for name in _SOLVER_SETTINGS if self._extra_params[name] is not None}
+        if self._fluid:
+            # The velocity divergence of the fluid oscillates fast at large k, without effect on the other species: it does not set the time steps.
+            kwargs['error_weights'] = {'theta_de': 0., **kwargs.get('error_weights', {})}
+        values = _import_discoeb().solve_eb(cosmology, kmodes, a, keep=names, **settings, **kwargs)[0]
+        if self._fluid:
+            values = jnp.where(self._crosses_minus_one, jnp.nan, values)
+        return values
+
+    def _get_z_reio(self):
         r"""
-        Run (and cache) DISCO-EB's background and thermal-history evolution.
+        Return the redshift of reionization, computed once, such that the Thomson optical depth of the electrons that it frees is ``tau_reio``, and the
+        number of helium nuclei per hydrogen nucleus.
+        """
+        if self._z_reio is None:
+            from discoeb.components.recombination import AKTHOM_PER_OMEGAB, const_mHe_mH
+            YHe, z = self._discoeb_params['Y_He'], _Z_REIO_DEPTH
+            helium_fraction = YHe / (const_mHe_mH * (1. - YHe))
+            # The optical depth per unit redshift of a fully ionized hydrogen, opacity / (dz / dtau), with the opacity and the Hubble rate in 1/Mpc.
+            hubble = self.get_background().hubble_function(z) / (constants.c / 1e3)
+            integrand = AKTHOM_PER_OMEGAB * (1. - YHe) * self['omega_b'] * (1. + z)**2 / hubble
+            depth = jnp.trapezoid(integrand * _get_reionization(z, _Z_REIO[:, None], helium_fraction), z, axis=-1)
+
+            def check(tau_reio, depth_max):
+                if not 0. <= tau_reio <= depth_max:
+                    raise CosmologyInputError(f'tau_reio must be between 0 and {depth_max:.3f}, that of a reionization at z = {_Z_REIO[-1]}; here {tau_reio}')
+
+            exception(check, self['tau_reio'], depth[-1])
+            self._z_reio = interp1d(self['tau_reio'], depth, _Z_REIO), helium_fraction
+        return self._z_reio
+
+    def _get_thermodynamics(self):
+        r"""
+        Return DISCO-EB's thermal history without reionization, computed once, from a solve of a single super-horizon mode.
 
         Returns
         -------
-        bg : dict
-            Dictionary of numpy arrays / floats holding the DISCO-EB thermal history
-            (``aexp``, ``tau``, ``xe``, ``opac``, ``Tm``) and the background densities
-            (``grhom``, ``grhog``, ``Omegab``) needed by :class:`Thermodynamics`.
+        lna : array of shape (num_thermo,)
+            Natural logarithm of the scale factors, uniformly spaced from DISCO-EB's start to today.
+
+        thermodynamics : dict
+            Conformal time ``tau`` (Mpc), opacity ``opacity`` (1/Mpc), free electron fraction ``xe``, matter temperature ``Tmat`` (K),
+            conformal Hubble rate ``aH`` (1/Mpc), baryon and photon densities ``rho_b``, ``rho_g`` (in units of :math:`\omega`), each of
+            shape (num_thermo,).
         """
-        if self._discoeb_bg is None:
-            jax, jnp, evolve_background, _, _, _ = _import_discoeb()
-            extra = self._extra_params
-            jit_background = _discoeb_background_jit(
-                evolve_background, extra['thermo_module'], extra['num_thermo'],
-                extra['bg_rtol'], extra['bg_atol'])
-            param = {name: jnp.asarray(value, dtype='f8')
-                     for name, value in self._discoeb_params.items()}
-            param['Nmnu'] = int(param['Nmnu'])
-            out = jit_background(param)
-            aexp = np.asarray(out['aexp'], dtype='f8')
-            tau = np.asarray(out['tau'], dtype='f8')
-            # RECFAST stores the baryon temperature ``Tm`` directly; the MB95 module does not, but
-            # both branches store the composed spline ``a * T_b``, from which ``Tm`` is recovered.
-            if 'Tm' in out:
-                Tm = np.asarray(out['Tm'], dtype='f8')
+        if self._thermodynamics is None:
+            discoeb = _import_discoeb()
+            lna = np.linspace(np.log(discoeb.A_START), 0., self._extra_params['num_thermo'])
+            # The first scale factor is exactly DISCO-EB's start, where the solve records its initial state.
+            a = np.exp(lna)
+            a[0], a[-1] = discoeb.A_START, 1.
+            values = self._solve(self._get_cosmology(), self._kmodes[:1], a, _THERMODYNAMICS_NAMES)
+            self._thermodynamics = (lna, dict(zip(_THERMODYNAMICS_NAMES, values[:, 0])))
+        return self._thermodynamics
+
+    def _get_perturbations(self):
+        r"""
+        Return DISCO-EB's perturbations, computed once.
+
+        Returns
+        -------
+        kmodes : array of shape (nk,)
+            Wavenumbers, in :math:`\mathrm{Mpc}^{-1}`.
+
+        perturbations : dict
+            Density contrasts ``delta_*`` (synchronous gauge) and velocity divergences ``theta_*`` (Newtonian gauge), divided by :math:`-a H`
+            as in the other engines (on large scales, :math:`\theta = f \delta`), each of shape (nk, nz).
+
+        z : array of shape (nz,)
+            Redshifts, ascending.
+        """
+        if self._perturbations is None:
+            names = ['delta_c', 'delta_b', 'theta_b', 'delta_g', 'theta_g', 'delta_rho_ur', 'delta_rho_streaming_ur', 'momentum_ur',
+                     'rho_ur', 'rho_c', 'rho_b', 'alpha', 'aH']
+            if self._massive:
+                names += ['delta_rho_nu', 'momentum_nu', 'rho_nu', 'pressure_nu']
+            if self._fluid:
+                names += ['delta_de', 'theta_de']
+            # DISCO-EB takes increasing scale factors (descending redshifts); the result is put back in ascending z.
+            values = self._solve(self._get_cosmology(), self._kmodes, 1. / (1. + self._z_pk[::-1]), tuple(names))
+            values = dict(zip(names, values[..., ::-1]))
+            # The velocity divergences go from the synchronous to the Newtonian gauge (Ma & Bertschinger 1995, eq. 27b), as in CLASS.
+            shift = values['alpha'] * self._kmodes[:, None]**2
+            rho_cb = values['rho_c'] + values['rho_b']
+            momentum_cb = values['rho_b'] * values['theta_b']
+            perturbations = _get_matter_contrasts(values)
+            perturbations.update(theta_cb=momentum_cb / rho_cb + shift,
+                                 delta_cdm=values['delta_c'], theta_cdm=shift, delta_b=values['delta_b'], theta_b=values['theta_b'] + shift,
+                                 delta_g=values['delta_g'], theta_g=values['theta_g'] + shift,
+                                 delta_ur=(values['delta_rho_ur'] + values['delta_rho_streaming_ur']) / values['rho_ur'],
+                                 theta_ur=values['momentum_ur'] / (4. / 3. * values['rho_ur']) + shift)
+            if self._massive:
+                rho_plus_p_ncdm = values['rho_nu'] + values['pressure_nu']
+                perturbations.update(theta_m=(momentum_cb + values['momentum_nu']) / (rho_cb + rho_plus_p_ncdm) + shift,
+                                     delta_ncdm=values['delta_rho_nu'] / values['rho_nu'],
+                                     theta_ncdm=values['momentum_nu'] / rho_plus_p_ncdm + shift)
             else:
-                Tm = np.asarray(out['tempba_of_tau_spline'].evaluate(tau), dtype='f8') / aexp
-            # keep only plain numpy/float values, so the engine stays a clean pytree
-            self._discoeb_bg = {
-                'aexp': aexp,
-                'tau': tau,
-                'xe': np.asarray(out['xe'], dtype='f8'),
-                'opac': np.asarray(out['opac'], dtype='f8'),
-                'Tm': Tm,
-                'grhom': float(out['grhom']),
-                'grhog': float(out['grhog']),
-                'Omegab': float(out['Omegab'])}
-        return self._discoeb_bg
-
-    def get_discoeb_perturbations(self):
-        r"""
-        Run (and cache) DISCO-EB's background and perturbation evolution.
-
-        Returns
-        -------
-        kmodes : array
-            Wavenumbers, in :math:`\mathrm{Mpc}^{-1}`, shape ``(nk,)``.
-
-        y : array
-            Perturbations, of shape ``(nk, nz, 20)``; see :data:`DISCOEB_VARIABLES` for the
-            meaning of the last axis.
-
-        z : array
-            Redshifts corresponding to the second axis of ``y``, ascending.
-        """
-        if self._discoeb_pert is None:
-            jax, jnp, evolve_background, evolve_perturbations, evolve_perturbations_batched, _ = \
-                _import_discoeb()
-            extra = self._extra_params
-            kmin, kmax = self._get_kgrid()
-            # ``self._z_pk`` is ascending, so ``aexp_out`` is descending.  DISCO-EB's perturbation
-            # solver requires its output scale factors -- hence its conformal-time ``saveat.ts`` --
-            # to be *increasing*, so solve in ascending ``aexp`` (descending z) and reorder back.
-            aexp_out = 1. / (1. + self._z_pk)
-            order = np.argsort(aexp_out)
-            inverse_order = np.argsort(order)
-            solve = _discoeb_solve_jit(
-                evolve_background, evolve_perturbations, evolve_perturbations_batched,
-                nk=extra['nk'], Nmnu=int(self._discoeb_params['Nmnu']),
-                lmaxg=extra['lmaxg'], lmaxgp=extra['lmaxgp'], lmaxr=extra['lmaxr'],
-                lmaxnu=extra['lmaxnu'], nqmax=extra['nqmax'], rtol=extra['rtol'],
-                atol=extra['atol'], max_steps=extra['max_steps'], pcoeff=extra['pcoeff'],
-                icoeff=extra['icoeff'], dcoeff=extra['dcoeff'], factormax=extra['factormax'],
-                factormin=extra['factormin'], thermo_module=extra['thermo_module'],
-                num_thermo=extra['num_thermo'], bg_rtol=extra['bg_rtol'], bg_atol=extra['bg_atol'],
-                batched=extra['batched'], batch_size=extra['batch_size'])
-            param = {name: jnp.asarray(value, dtype='f8')
-                     for name, value in self._discoeb_params.items()}
-            kmodes, y = solve(param, jnp.asarray(aexp_out[order], dtype='f8'),
-                              jnp.asarray(kmin, dtype='f8'), jnp.asarray(kmax, dtype='f8'))
-            y = y[:, inverse_order, :]      # back to the engine's ascending-z ordering
-            # in jax mode keep the tracers (so the result stays differentiable); else to numpy
-            self._discoeb_pert = (self._np.asarray(kmodes), self._np.asarray(y), self._z_pk)
-        return self._discoeb_pert
-
-
-def _make_of_tuple(of):
-    """Return ``of`` as a list of strings (a single string is a 1-element list)."""
-    if isinstance(of, str):
-        return [of]
-    return list(of)
+                perturbations['theta_m'] = perturbations['theta_cb']
+            if self._fluid:
+                perturbations.update(delta_fld=values['delta_de'], theta_fld=values['theta_de'] + shift)
+            perturbations = {name: -value / values['aH'] if name.startswith('theta_') else value for name, value in perturbations.items()}
+            self._perturbations = (self._kmodes, perturbations, self._z_pk)
+        return self._perturbations
 
 
 class Background(DefaultBackground):
     r"""
-    Background quantities.
-
-    DISCO-EB evolves the same Friedmann background as :class:`DefaultBackground`
-    (:math:`\Lambda\mathrm{CDM}` + :math:`(w_{0}, w_{a})` dark energy + curvature + massive
-    neutrinos), so the (well-tested, analytic) default implementation is used, which provides
-    distances, the growth factor/rate and all the energy densities.
+    Background quantities, from :class:`DefaultBackground`, which solves the same Friedmann equations as DISCO-EB
+    (:math:`\Lambda\mathrm{CDM}` with :math:`(w_{0}, w_{a})` dark energy, curvature and massive neutrinos).
     """
 
 
-@utils.addproperty('rs_drag', 'z_drag', 'z_star', 'rs_star', 'theta_star', 'YHe')
+@utils.addproperty('rs_drag', 'z_drag', 'z_star', 'rs_star', 'theta_star', 'YHe', 'tau_reio', 'z_reio')
 class Thermodynamics(BaseSection):
     r"""
-    Thermodynamics, from DISCO-EB's thermal history (RECFAST by default).
-
-    Provides the recombination redshift :attr:`z_star`, the baryon drag redshift :attr:`z_drag`
-    and the comoving sound horizon at those epochs, computed by integrating DISCO-EB's baryon
-    sound speed over its conformal-time grid.
+    Thermodynamics from DISCO-EB's RECFAST thermal history: the recombination redshift (Thomson optical depth of 1, with that of reionization,
+    as for CLASS), the baryon drag redshift (drag depth of 1, without reionization), and the comoving sound horizon at them.
     """
 
     def __init__(self, engine):
         super().__init__(engine)
         self._h = engine['h']
-        bg = engine.get_discoeb_background()
-        np_ = np
+        lna, thermodynamics = engine._get_thermodynamics()
+        step = lna[1] - lna[0]
+        aH, opacity, xe = (thermodynamics[name] for name in ['aH', 'opacity', 'xe'])
+        # DISCO-EB's thermal history is without reionization, which is added here as DISCO-EB does for the CMB.
+        self._z_reio, helium_fraction = engine._get_z_reio()
+        self._tau_reio = engine['tau_reio']
+        xe_total = xe + _get_reionization(np.expm1(-lna), self._z_reio, helium_fraction, xe=xe)
+        # The acoustic sound speed is that of the baryon-photon fluid, c_s^2 = 1 / (3 (1 + R)) with R = 3 rho_b / (4 rho_g). DISCO-EB's
+        # cs2 is the baryon thermal sound speed of the baryon Euler equation, a different quantity.
+        R = 0.75 * thermodynamics['rho_b'] / thermodynamics['rho_g']
+        cs = 1. / jnp.sqrt(3. * (1. + R))
+        # The integrals are in ln a, d tau / d ln a = 1 / aH, on every other node. The comoving sound horizon (Mpc) starts from c_s tau at
+        # DISCO-EB's start, deep in the radiation era. The Thomson optical depth and the drag depth (integral of opacity / R) are to today.
+        self._lna_grid = lna[::2]
+        self._rs_grid = (cs[0] * thermodynamics['tau'][0] + _cumulative_simpson(cs / aH, step)) * self._h
+        self._kappa_grid = _depth_to_today(opacity * xe_total / xe / aH, step)
+        self._kappa_drag_grid = _depth_to_today(opacity / (R * aH), step)
+        self._lna_all, self._xe_grid, self._Tb_grid = lna, xe_total, thermodynamics['Tmat']
+        # The depths decrease with a, strictly in the window around recombination, where log(depth) is smooth in ln a.
+        z_grid = np.expm1(-self._lna_grid)
+        window = (z_grid > _Z_SEARCH[0]) & (z_grid < _Z_SEARCH[1])
+        kappa, kappa_drag = self._kappa_grid[window], self._kappa_drag_grid[window]
 
-        aexp = np_.asarray(bg['aexp'], dtype='f8')
-        tau = np_.asarray(bg['tau'], dtype='f8')
-        xe = np_.asarray(bg['xe'], dtype='f8')
-        opac = np_.asarray(bg['opac'], dtype='f8')
-        grhom = float(bg['grhom'])
-        grhog = float(bg['grhog'])
-        Omegab = float(bg['Omegab'])
+        def check(kappa_first, kappa_last, kappa_drag_first, kappa_drag_last):
+            if not (kappa_first > 1. > kappa_last and kappa_drag_first > 1. > kappa_drag_last):
+                raise CosmologyComputationError('Could not locate the recombination or the baryon drag (depth of 1) in the thermal '
+                                                'history.')
 
-        # keep only the physical, increasing-in-a part of the grid
-        order = np_.argsort(aexp)
-        aexp, tau, xe, opac = (arr[order] for arr in (aexp, tau, xe, opac))
-        mask = (aexp > 0.) & np_.isfinite(tau)
-        aexp, tau, xe, opac = (arr[mask] for arr in (aexp, tau, xe, opac))
-
-        z = 1. / aexp - 1.
-
-        # baryon-photon acoustic sound speed: c_s^2 = 1 / (3 (1 + R)), R = 3 rho_b / (4 rho_gamma).
-        # NB: DISCO-EB's ``cs2`` is the (tiny) *baryon* thermal sound speed used in the baryon Euler
-        # equation; the acoustic sound horizon is set by the photon pressure, hence 1/sqrt(3(1+R)).
-        R = 3. * grhom * Omegab * aexp / (4. * grhog)
-        cs = 1. / np_.sqrt(3. * (1. + R))
-        # comoving sound horizon r_s(tau) = int c_s dtau, in Mpc (tau in Mpc, c_s in units of c)
-        rs_Mpc = _cumulative_trapezoid(cs, tau)
-        # Thomson optical depth from tau to today: kappa(tau) = int_tau^{tau0} opac dtau
-        kappa = _reverse_cumulative_trapezoid(opac, tau)
-
-        # store (descending in z, i.e. ascending in a/tau) for interpolation
-        self._z_grid = z
-        self._tau_grid = tau
-        self._rs_grid = rs_Mpc * self._h          # in Mpc/h
-        self._kappa_grid = kappa
-        self._xe_grid = xe
-        self._cs_grid = cs
-
-        # recombination: kappa = 1
-        self._z_star = _interp_root(z, kappa, 1.)
-        self._rs_star = float(np_.interp(-self._z_star, -z, self._rs_grid))
+        exception(check, kappa[0], kappa[-1], kappa_drag[0], kappa_drag[-1])
+        lna_star, lna_drag = (interp1d(jnp.zeros(()), -jnp.log(depth), self._lna_grid[window]) for depth in (kappa, kappa_drag))
+        self._z_star, self._z_drag = jnp.expm1(-lna_star), jnp.expm1(-lna_drag)
+        self._rs_star, self._rs_drag = (interp1d(lna_at, self._lna_grid, self._rs_grid) for lna_at in (lna_star, lna_drag))
         ba = engine.get_background()
         self._theta_star = self._rs_star / ba.comoving_transverse_distance(self._z_star)
-
-        # drag epoch: Eisenstein & Hu (1998) fitting formula (as in CLASS / the eisenstein_hu engine)
-        omega_b = float(engine['omega_b'])
-        omega_m = float(engine['omega_cdm'] + engine['omega_b'])
-        b1 = 0.313 * omega_m**(-0.419) * (1. + 0.607 * omega_m**0.674)
-        b2 = 0.238 * omega_m**0.223
-        self._z_drag = float(1345. * omega_m**0.251 / (1. + 0.659 * omega_m**0.828)
-                             * (1. + b1 * omega_b**b2))
-        self._rs_drag = float(np_.interp(-self._z_drag, -z, self._rs_grid))
-
-        self._YHe = float(engine._discoeb_params['YHe'])
-
-        # CosmoMC-approximation sound-horizon angle (computed once; keeps the section jax-safe,
-        # i.e. holding only scalars/arrays rather than a reference to the engine).
-        rs_cosmomc, zstar_cosmomc = _compute_rs_cosmomc(ba.Omega0_b * ba.h**2, ba.Omega0_m * ba.h**2,
-                                                        ba.hubble_function)
-        self._theta_cosmomc = float(rs_cosmomc * ba.h / ba.comoving_transverse_distance(zstar_cosmomc))
-
-        # baryon temperature grid (DISCO-EB stores Tm directly, in K)
-        Tm = np_.asarray(bg['Tm'], dtype='f8')[order][mask]
-        self._Tb_grid = Tm
+        self._YHe = engine._discoeb_params['Y_He']
+        # The sound horizon angle of CosmoMC's approximation is computed once, so that the section holds no reference to the engine.
+        rs_cosmomc, z_star_cosmomc = _compute_rs_cosmomc(ba.Omega0_b * ba.h**2, ba.Omega0_m * ba.h**2, ba.hubble_function)
+        self._theta_cosmomc = rs_cosmomc * ba.h / ba.comoving_transverse_distance(z_star_cosmomc)
 
     @property
     def theta_cosmomc(self):
-        r"""CosmoMC-approximation sound horizon angle :math:`r_{s}/D_{M}(z_{*})`, unitless."""
+        r"""Sound horizon angle :math:`r_{s}/D_{M}(z_{*})` of CosmoMC's approximation, unitless."""
         return self._theta_cosmomc
 
     @utils.flatarray()
     def x_e(self, z):
-        r"""Free electron fraction :math:`x_{e}` at redshift ``z`` (from DISCO-EB's RECFAST)."""
-        return np.interp(-np.asarray(z), -self._z_grid, self._xe_grid, left=None, right=None)
+        r"""Free electron fraction :math:`x_{e}` at redshift ``z``."""
+        return jnp.interp(-jnp.log1p(z), self._lna_all, self._xe_grid)
 
     @utils.flatarray()
     def rs(self, z):
         r"""Comoving sound horizon at redshift ``z``, in :math:`\mathrm{Mpc}/h`."""
-        return np.interp(-np.asarray(z), -self._z_grid, self._rs_grid, left=None, right=None)
+        return interp1d(-jnp.log1p(z), self._lna_grid, self._rs_grid)
 
     @utils.flatarray()
     def kappa(self, z):
-        r"""Thomson optical depth from ``z`` to today (unitless)."""
-        return np.interp(-np.asarray(z), -self._z_grid, self._kappa_grid, left=None, right=None)
+        r"""Thomson optical depth from ``z`` to today, unitless."""
+        return jnp.interp(-jnp.log1p(z), self._lna_grid, self._kappa_grid)
 
     @utils.flatarray()
     def T_b(self, z):
-        r"""Baryon temperature at redshift ``z``, in K."""
-        return np.interp(-np.asarray(z), -self._z_grid, self._Tb_grid, left=None, right=None)
-
-
-def _cumulative_trapezoid(y, x):
-    """Cumulative trapezoidal integral of ``y`` over ``x``, starting at 0 (same length as ``y``)."""
-    dx = np.diff(x)
-    segments = 0.5 * (y[1:] + y[:-1]) * dx
-    return np.concatenate([[0.], np.cumsum(segments)])
-
-
-def _reverse_cumulative_trapezoid(y, x):
-    r"""Return :math:`\int_{x}^{x_\mathrm{max}} y\, dx'` on the grid (same length as ``y``)."""
-    forward = _cumulative_trapezoid(y, x)
-    return forward[-1] - forward
-
-
-def _interp_root(x, fvalue, target):
-    """Return ``x`` where the monotonic ``fvalue(x)`` crosses ``target`` (linear interpolation)."""
-    fvalue = np.asarray(fvalue, dtype='f8')
-    x = np.asarray(x, dtype='f8')
-    g = fvalue - target
-    # find a bracketing interval where the sign changes
-    sign_change = np.where(np.sign(g[:-1]) * np.sign(g[1:]) <= 0)[0]
-    if len(sign_change) == 0:
-        raise CosmologyComputationError('Could not locate crossing of {} in thermodynamics.'.format(
-            target))
-    i = sign_change[0]
-    x0, x1, g0, g1 = x[i], x[i + 1], g[i], g[i + 1]
-    if g1 == g0:
-        return float(x0)
-    return float(x0 + (x1 - x0) * (-g0) / (g1 - g0))
-
-
-@utils.addproperty('k_pivot', 'n_s', 'alpha_s', 'beta_s')
-class Primordial(BaseSection):
-    r"""Primordial power spectrum (power-law, as used by DISCO-EB)."""
-
-    def __init__(self, engine):
-        super().__init__(engine)
-        self._h = engine['h']
-        self._A_s = engine._A_s
-        self._n_s = engine['n_s']
-        # DISCO-EB does not implement running; expose zeros for interface completeness.
-        self._alpha_s = 0.
-        self._beta_s = 0.
-        self._k_pivot = engine['k_pivot'] / self._h      # to h/Mpc
-        self._rsigma8 = engine._rescale_sigma8()
-
-    @property
-    def A_s(self):
-        r"""Scalar amplitude of the primordial power spectrum at :math:`k_\mathrm{pivot}`."""
-        return self._A_s * self._rsigma8**2
-
-    @property
-    def ln_1e10_A_s(self):
-        r""":math:`\ln(10^{10}A_s)`, unitless."""
-        return self._np.log(1e10 * self.A_s)
-
-    def pk_k(self, k, mode='scalar'):
-        r"""
-        The primordial spectrum of curvature perturbations at ``k``, in :math:`(\mathrm{Mpc}/h)^{3}`.
-
-        Parameters
-        ----------
-        k : array_like
-            Wavenumbers, in :math:`h/\mathrm{Mpc}`.
-
-        mode : string, default='scalar'
-            Only 'scalar' is implemented.
-
-        Returns
-        -------
-        pk : array
-            The primordial power spectrum.
-        """
-        if mode != 'scalar':
-            raise CosmologyInputError('discoeb only implements the scalar primordial spectrum; '
-                                      'got mode={}.'.format(mode))
-        k = self._np.asarray(k)
-        return self._h**3 * self.A_s * (k / self._k_pivot)**(self._n_s - 1.)
-
-    def pk_interpolator(self, mode='scalar'):
-        """Return :class:`PowerSpectrumInterpolator1D` for the primordial power spectrum."""
-        return PowerSpectrumInterpolator1D.from_callable(
-            pk_callable=lambda k: self.pk_k(k, mode=mode))
+        r"""Baryon temperature at redshift ``z``, in K, without the heating by reionization."""
+        return jnp.interp(-jnp.log1p(z), self._lna_all, self._Tb_grid)
 
 
 class Transfer(BaseSection):
     r"""
-    Matter transfer function, from DISCO-EB's linear perturbations.
-
-    On super-horizon scales the matter density contrast of adiabatic perturbations behaves as
-    :math:`\delta_{m} \propto k^{2}`, so the transfer function -- normalised to unity on large
-    scales, as for the other :mod:`cosmoprimo` engines -- is obtained as
+    Matter transfer function, from DISCO-EB's linear perturbations, normalised to unity on large scales as for the other engines:
 
     .. math::
 
         T(k) = \frac{\delta_{m}(k) / k^{2}}{\lim_{k \to 0} \delta_{m}(k) / k^{2}}
-
-    This is independent of the growth normalisation (which cancels between numerator and
-    denominator), so ``T(k)`` is the scale-dependent *shape* of the transfer function.
     """
 
     def __init__(self, engine):
         super().__init__(engine)
         self._h = engine['h']
-        kmodes, y, self._z = engine.get_discoeb_perturbations()
-        self._k_deb = np.asarray(kmodes, dtype='f8')                      # 1/Mpc, ascending
-        self._delta_m = np.asarray(y[..., DISCOEB_VARIABLES['delta_m']], dtype='f8')  # (nk, nz)
-        # super-horizon normalisation delta_m/k^2 at the smallest k, for each redshift
-        self._norm = self._delta_m[0, :] / self._k_deb[0]**2              # (nz,)
+        self._k_deb, perturbations, self._z = engine._get_perturbations()  # k in 1/Mpc, ascending
+        self._delta_m = perturbations['delta_m']  # (nk, nz)
+        # The normalisation is delta_m / k^2 at the smallest k (super-horizon), at each redshift.
+        self._norm = self._delta_m[0, :] / self._k_deb[0]**2
 
     def transfer_k(self, k, z=0.):
         r"""
@@ -740,71 +635,47 @@ class Transfer(BaseSection):
             Wavenumbers, in :math:`h/\mathrm{Mpc}`.
 
         z : float, default=0
-            Redshift at which to evaluate the transfer function (nearest computed redshift).
+            Redshift, the nearest of the computed ones being taken.
 
         Returns
         -------
         transfer : array
             Matter transfer function.
         """
-        k = self._np.asarray(k, dtype='f8')
-        iz = int(np.argmin(np.abs(self._z - z)))
-        k_deb = k * self._h
-        delta_m = np.interp(k_deb, self._k_deb, self._delta_m[:, iz])
-        with np.errstate(divide='ignore', invalid='ignore'):
-            ksq = np.where(k_deb > 0., k_deb**2, np.inf)
-            transfer = (delta_m / ksq) / self._norm[iz]
-        return np.where(k_deb > 0., transfer, 1.)
+        k_deb = self._np.asarray(k, dtype='f8') * self._h
+        iz = np.argmin(np.abs(self._z - z))
+        # The logarithm of the transfer function is smooth in log(k), contrary to delta_m, which goes as k^2 on large scales.
+        log_transfer = Interpolator1D(self._k_deb, self._np.log(self._delta_m[:, iz] / self._k_deb**2 / self._norm[iz]), interp_x='log', extrap=True)
+        # The transfer function is 1 at k = 0; the inner where keeps the derivative finite there.
+        positive = k_deb > 0.
+        return self._np.where(positive, self._np.exp(log_transfer(self._np.where(positive, k_deb, 1.))), 1.)
 
 
 class Fourier(BaseSection):
     r"""
-    Fourier-space quantities, from DISCO-EB's linear perturbations.
-
-    Provides the linear matter power spectrum (and cross-spectra between the density and velocity
-    divergence of the various species), from which :math:`\sigma_{8}`, :math:`\sigma(r, z)` and the
-    growth rate are derived.
+    Fourier-space quantities, from DISCO-EB's linear perturbations: the power spectra of the density and velocity divergence of
+    each species, and their cross-spectra, from which :math:`\sigma_{8}` and :math:`\sigma(r, z)` follow.
     """
 
     def __init__(self, engine):
         super().__init__(engine)
+        self._engine = engine
         self._h = engine['h']
-        self._rsigma8 = engine._rescale_sigma8()
-        # store the DISCO-EB outputs and primordial parameters, so the section holds only
-        # arrays/scalars (no reference back to the engine).  Kept as ``self._np`` arrays so the
-        # power spectrum remains differentiable in jax mode.
-        kmodes, y, z = engine.get_discoeb_perturbations()
-        self._k_deb = self._np.asarray(kmodes)             # 1/Mpc
-        self._y = self._np.asarray(y)                      # (nk, nz, nvar)
-        self._z = z                                        # ascending (concrete)
-        dp = engine._discoeb_params
-        self._A_s = dp['A_s']
-        self._n_s = dp['n_s']
-        self._k_p = dp['k_p']
-        # primordial factor 2 pi^2 A_s (k/k_p)^(n_s-1) k^-3, in Mpc^3 (k in 1/Mpc)
-        self._prim_deb = 2. * np.pi**2 * self._A_s * (self._k_deb / self._k_p)**(self._n_s - 1.)\
-            * self._k_deb**(-3.)
+        self._k_deb, self._perturbations, self._z = engine._get_perturbations()  # k in 1/Mpc; each perturbation of shape (nk, nz)
+        # The primordial factor 2 pi^2 P_R(k) / k^3, in (Mpc/h)^3, with the amplitude that gives sigma8, if it is an input.
+        self._primordial_pk = 2. * np.pi**2 * engine.get_primordial().pk_k(self._k_deb / self._h) / self._k_deb**3
         self._pk_interpolators = {}
-
-    def _pk_deb(self, idx1, idx2):
-        r"""Power spectrum of ``y[idx1] x y[idx2]`` on the (k, z) grid, in :math:`\mathrm{Mpc}^3`."""
-        return self._prim_deb[:, None] * self._y[..., idx1] * self._y[..., idx2]
-
-    def _index_of(self, of_):
-        if of_ not in _OF_TO_INDEX:
-            raise CosmologyInputError(
-                'discoeb does not provide "{}"; available quantities are {}'.format(
-                    of_, sorted(_OF_TO_INDEX)))
-        return _OF_TO_INDEX[of_]
+        self._non_linear_ratio = None
 
     def table(self, non_linear=False, of='delta_m'):
         r"""
-        Return the linear power spectrum table, in :math:`(\mathrm{Mpc}/h)^{3}`.
+        Return the power spectrum table, in :math:`(\mathrm{Mpc}/h)^{3}`.
 
         Parameters
         ----------
         non_linear : bool, default=False
-            DISCO-EB is linear-only; ``True`` raises an error.
+            Whether to multiply the linear power spectrum by the ratio of HMcode-2020 for matter, if requested in parameters with
+            ``non_linear='mead2020'``.
 
         of : string, tuple, default='delta_m'
             Perturbed quantity (or pair, for the cross-spectrum).
@@ -820,16 +691,24 @@ class Fourier(BaseSection):
         pk : array
             Power spectrum, of shape ``(len(k), len(z))``.
         """
+        if non_linear and not self._engine['non_linear']:
+            raise CosmologyInputError("For the non-linear power spectrum, set non_linear to 'mead2020'")
+        of = [of] if isinstance(of, str) else list(of)
+        for name in of:
+            if name not in self._perturbations:
+                raise CosmologyInputError(f'discoeb does not provide "{name}" for this cosmology; available quantities are '
+                                          f'{sorted(self._perturbations)}')
+        # The auto-spectrum of of[0], or the cross-spectrum of of[0] and of[1].
+        first, second = (self._perturbations[name] for name in (of + of)[:2])
+        k, pk = self._k_deb / self._h, self._primordial_pk[:, None] * first * second
         if non_linear:
-            raise CosmologyInputError(
-                'discoeb is a linear-only solver; the non-linear power spectrum is not available.')
-        of = _make_of_tuple(of)
-        indices = [self._index_of(of_) for of_ in of]
-        indices = (indices + [indices[0]])[:2]
-        pk_deb = self._pk_deb(*indices)
-        # to cosmoprimo units: k[h/Mpc] = k[1/Mpc] / h ; P[(Mpc/h)^3] = P[Mpc^3] * h^3
-        k = self._k_deb / self._h
-        pk = pk_deb * self._h**3 * self._rsigma8**2
+            if self._non_linear_ratio is None:  # it is the same for all perturbed quantities
+                # HMcode takes fixed wavenumbers in h/Mpc.
+                k_hmcode = np.geomspace(self._engine._extra_params['kmin'], self._engine._extra_params['kmax'], 512)
+                contrasts = {name: Interpolator1D(self._k_deb, self._perturbations[name], interp_x='log', extrap=True)(k_hmcode * self._h) for name in ['delta_m', 'delta_cb']}
+                ratio = Interpolator1D(k_hmcode, hmcode2020_ratio_from_contrasts(k_hmcode, self._z, contrasts, self._engine), interp_x='log', extrap=True)
+                self._non_linear_ratio = ratio(jnp.clip(k, k_hmcode[0], k_hmcode[-1]))
+            pk = pk * self._non_linear_ratio
         return k, self._z, pk
 
     def pk_interpolator(self, non_linear=False, of='delta_m', **kwargs):
@@ -839,11 +718,10 @@ class Fourier(BaseSection):
         Parameters
         ----------
         non_linear : bool, default=False
-            DISCO-EB is linear-only; ``True`` raises an error.
+            Whether to return the non-linear power spectrum, see :meth:`table`.
 
         of : string, tuple, default='delta_m'
-            Perturbed quantity (or pair, for the cross-spectrum), e.g. ``delta_m``, ``delta_cb``,
-            ``('delta_cb', 'theta_cb')``.
+            Perturbed quantity (or pair, for the cross-spectrum), e.g. ``delta_m``, ``delta_cb``, ``('delta_cb', 'theta_cb')``.
 
         kwargs : dict
             Arguments for :class:`PowerSpectrumInterpolator2D`.
@@ -852,29 +730,19 @@ class Fourier(BaseSection):
         -------
         PowerSpectrumInterpolator2D
         """
-        key = (tuple(_make_of_tuple(of)), tuple(sorted((k, str(v)) for k, v in kwargs.items())))
+        key = (bool(non_linear), tuple([of] if isinstance(of, str) else of), tuple(sorted((name, str(value)) for name, value in kwargs.items())))
         if key not in self._pk_interpolators:
             ka, za, pka = self.table(non_linear=non_linear, of=of)
-            # self._np (not np) so the table stays a jax array in jax mode: cosmoprimo's
-            # PowerSpectrumInterpolator2D is itself jax-friendly, so sigma_rz,
-            # sigma8, ... remain differentiable w.r.t. the cosmological parameters.
-            #
-            # With a single output redshift the 2D interpolator has nothing to interpolate along
-            # ``z`` and requires a ``growth_factor_sq``; there is no growth information in a
-            # one-point grid, so pass a constant unit growth.  Evaluation at the single computed
-            # redshift (e.g. ``sigma8_m`` for z=[0.]) is then exact.
-            if self._np.asarray(za).size == 1 and 'growth_factor_sq' not in kwargs:
-                from .jax import Partial
+            # A table at a single redshift has no growth along z, and PowerSpectrumInterpolator2D then needs a growth_factor_sq: a constant
+            # unit growth makes the evaluation at that redshift exact.
+            if za.size == 1 and 'growth_factor_sq' not in kwargs:
                 kwargs['growth_factor_sq'] = Partial(self._np.ones_like)
-            self._pk_interpolators[key] = PowerSpectrumInterpolator2D(
-                ka, za, self._np.abs(pka), **kwargs)
+            # The absolute value is for the cross-spectra, as in the other engines.
+            self._pk_interpolators[key] = PowerSpectrumInterpolator2D(ka, za, self._np.abs(pka), **kwargs)
         return self._pk_interpolators[key]
 
     def pk_kz(self, k, z, non_linear=False, of='delta_m'):
-        r"""
-        Return the linear power spectrum at ``k`` (in :math:`h/\mathrm{Mpc}`) and ``z``,
-        in :math:`(\mathrm{Mpc}/h)^{3}`.
-        """
+        r"""Return the power spectrum at ``k`` (in :math:`h/\mathrm{Mpc}`) and ``z``, in :math:`(\mathrm{Mpc}/h)^{3}`."""
         return self.pk_interpolator(non_linear=non_linear, of=of)(k, z=z)
 
     def sigma_rz(self, r, z, of='delta_m', **kwargs):
@@ -892,6 +760,61 @@ class Fourier(BaseSection):
 
     @property
     def sigma8_cb(self):
-        r"""Current r.m.s. of cold dark matter + baryon perturbations in spheres of
-        :math:`8\,\mathrm{Mpc}/h`."""
+        r"""Current r.m.s. of cold dark matter + baryon perturbations in spheres of :math:`8\,\mathrm{Mpc}/h`."""
         return self.sigma8_z(0., of='delta_cb')
+
+
+class Harmonic(BaseSection):
+    r"""
+    Power spectra of the CMB, without units, from DISCO-CMB, up to ``ellmax_cl``: dictionaries of arrays that start at :math:`\ell = 0`.
+    The universe must be flat.
+
+    The spectra of the lensing potential include the non-linear corrections of HMcode-2020 with ``non_linear='mead2020'``. Its cross-spectra with
+    temperature and polarization, 'tp' and 'ep', are not calculated: they are 0.
+    """
+
+    def __init__(self, engine):
+        super().__init__(engine)
+        if set(engine['modes']) != {'s'}:
+            raise CosmologyInputError(f'Engine discoeb only has scalar modes; here modes = {engine["modes"]}')
+        if use_jax(engine['Omega_k'], tracer_only=True) or engine['Omega_k'] != 0.:
+            raise CosmologyInputError('Engine discoeb assumes a flat universe for the spectra of the CMB')
+        self.ellmax_cl, lensing = int(engine['ellmax_cl']), bool(engine['lensing'])
+        discocmb = _import_discocmb()
+        grid, cosmology = _get_grid(self.ellmax_cl, lensing, engine._extra_params['nk_cmb']), engine._get_cosmology(z_re=engine._get_z_reio()[0])
+        names = sources = tuple(discocmb.LineOfSightSources.keep)
+        if engine['non_linear']:
+            names += ('delta_c', 'delta_b', 'rho_c', 'rho_b') + (('delta_rho_nu', 'rho_nu') if engine._massive else ())
+        with _extend_discocmb(self.ellmax_cl):  # the tolerance of the solve depends on the wavenumbers
+            values = engine._solve(cosmology, grid.k_values, grid.a_save, names, extra=(discocmb.LineOfSightSources,), error_weights=discocmb.error_weights(type(cosmology)))
+        h, ratio = engine['h'], None
+        if engine['non_linear']:
+            # The ratio at the scale factors of the solve closest to 17 ones that are uniform in ln a.
+            index = np.abs(np.log(grid.a_save) + np.linspace(0., np.log1p(_Z_MAX_LENSING_RATIO), 17)[:, None]).argmin(axis=-1)
+            z, k = 1. / grid.a_save[index] - 1., np.geomspace(1e-4, grid.layout.k_lensing[-1], 320)  # in h/Mpc
+            contrasts, lnk, nsolved = {}, np.log(grid.layout.k_lensing), len(grid.k_values)
+            for name, value in _get_matter_contrasts(dict(zip(names, values))).items():
+                value = value[:, index]
+                # Beyond the wavenumbers of the solve, the contrasts are linear in ln k.
+                slope = (value[-1] - value[-2]) / (lnk[nsolved - 1] - lnk[nsolved - 2])
+                value = jnp.concatenate([value, value[-1] + slope * (lnk[nsolved:, None] - lnk[nsolved - 1])])
+                contrasts[name] = Interpolator1D(grid.layout.k_lensing, value, interp_x='log', extrap=True)(k * h)
+            ratio = Interpolator2D(k, 1. + z, hmcode2020_ratio_from_contrasts(k, z, contrasts, engine), interp_x='log', interp_y='log')
+        primordial = {'A_s': engine.get_primordial().A_s, 'h': h} | {name: engine[name] for name in ['n_s', 'alpha_s', 'beta_s', 'k_pivot']}
+        self._unlensed, self._lensed = jax.jit(_get_spectra, static_argnames='lensing')(values[None, :len(sources)], grid, cosmology, primordial, ratio, lensing=lensing)
+
+    def unlensed_cl(self, ellmax=-1):
+        r"""Return unlensed :math:`C_{\ell}` ['tt', 'ee', 'bb', 'te'], unitless."""
+        return _get_table(self, self._unlensed, ['tt', 'ee', 'bb', 'te'], ellmax)
+
+    def lens_potential_cl(self, ellmax=-1):
+        r"""Return potential :math:`C_{\ell}` ['pp', 'tp', 'ep'], unitless; 'tp' and 'ep' are 0."""
+        if self._lensed is None:
+            raise CosmologyInputError('For the lensing potential, set lensing to True')
+        return _get_table(self, self._unlensed, ['pp', 'tp', 'ep'], ellmax)
+
+    def lensed_cl(self, ellmax=-1):
+        r"""Return lensed :math:`C_{\ell}` ['tt', 'ee', 'bb', 'te'], unitless."""
+        if self._lensed is None:
+            raise CosmologyInputError('For the lensed spectra, set lensing to True')
+        return _get_table(self, self._lensed, ['tt', 'ee', 'bb', 'te'], ellmax)

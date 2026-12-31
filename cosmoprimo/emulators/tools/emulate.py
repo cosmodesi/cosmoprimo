@@ -694,10 +694,12 @@ class Emulator(object):
         missing = [name for name in self.space.params if name not in given]
         if missing:
             raise ValueError(f'missing parameters {missing}')
-        if self.violation in ('ignore', 'clip', 'nan') or use_jax(*params.values()):
+        if self.violation in ('ignore', 'clip', 'nan'):
             return
-        violated = [constraint for constraint in self.constraints()
-                    if float(np.asarray(constraint.violation(self, given, params))) > 0.]
+        violations = [(constraint, constraint.violation(self, given, params)) for constraint in self.constraints()]
+        if use_jax(*[violation for _, violation in violations], tracer_only=True):
+            return
+        violated = [constraint for constraint, violation in violations if float(np.asarray(violation)) > 0.]
         if not violated:
             return
         reasons = '; '.join(constraint.describe(self, given, params) for constraint in violated)

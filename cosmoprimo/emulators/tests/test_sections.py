@@ -362,7 +362,7 @@ def test_harmonic_precision_turns_lensing_on_and_only_raises_ellmax():
     cosmo = Cosmology(engine='camb', ellmax_cl=3000)
     tuned = with_harmonic_precision(cosmo, of=('lensed_cl',), ellmax=2000)
     assert tuned['lensing'] is True
-    assert tuned['non_linear'] == 'mead2016'
+    assert tuned['non_linear'] == 'mead2020'
     assert tuned['ellmax_cl'] == 3000          # the request is smaller: not undercut
     assert with_harmonic_precision(cosmo, of=('lensed_cl',), ellmax=4000)['ellmax_cl'] == 4000
 

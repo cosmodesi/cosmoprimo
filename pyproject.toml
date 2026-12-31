@@ -18,8 +18,8 @@ classifiers = ["Programming Language :: Python :: 3"]
 [project.optional-dependencies]
 class = ["pyclass @ git+https://github.com/adematti/pyclass"]
 camb = ["camb"]
-# The master of this DISCO-EB fork carries the batched multi-redshift fix.
-discoeb = ["discoeb @ git+https://github.com/dforero0896/DISCO-EB.git@master"]
+# DISCO-CMB, which installs DISCO-EB version 2; choose the device with disco-cmb[cuda13], disco-cmb[hip] or disco-cmb[cpu].
+discoeb = ["disco-cmb>=1.1.2"]
 isitgr = ["isitgr"]
 mgcamb = ["mgcamb @ git+https://github.com/adematti/MGCAMB"]
 astropy = ["astropy"]

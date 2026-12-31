@@ -703,6 +703,20 @@ def test_predict_jits_and_differentiates(jax_trained):
     assert np.isclose(gradient, finite, rtol=1e-3)
 
 
+def test_a_jax_value_outside_the_box_raises(jax_trained):
+    """The bounds are checked for all values but those that JAX traces, for which the prediction is nan."""
+    import jax
+    from jax import numpy as jnp
+
+    def scalar(h):
+        return jax_trained.predict(h=h, omega_cdm=0.1201, logA=3.04)['lensed_cl.tt'][100]
+
+    assert np.isfinite(scalar(jnp.array(0.673)))
+    with pytest.raises(CoverageError):
+        scalar(jnp.array(0.5))
+    assert np.isnan(jax.jit(scalar)(0.5))
+
+
 def test_the_amplitude_scaling_traces_too(jax_trained):
     """`inverse_transform` runs at every prediction, so an np.exp there would break the trace
     just as surely as one in the engine."""
