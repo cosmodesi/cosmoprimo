@@ -165,6 +165,25 @@ def test_ebax_growth():
         cosmo.get_background().gravity(z)
 
 
+def test_ebax_equality():
+    """At ``a_eq``, baryons and cold dark matter are as dense as radiation, also if cold dark matter does not dilute as a^-3."""
+    jax = pytest.importorskip('jax')
+    pytest.importorskip('ebax')
+
+    def get_background(omega_cdm, **params):
+        return Cosmology(engine='ebax', omega_cdm=omega_cdm, **params).get_background()
+
+    for params in [{'ebax_model': 'interacting', 'dark_exchange': 0.2, 'dark_exchange_cdm': 0.02}, {'ebax_model': 'decaying', 'decay_fraction': 0.1, 'decay_rate': 50.}]:
+        background = get_background(0.12, **params)
+        z = 1. / background.a_eq - 1.
+        radiation = (1. + 7. / 8. * (4. / 11.)**(4. / 3.) * background.N_eff) * background.rho_g(z)
+        assert np.allclose(background.rho_b(z) + background.rho_cdm(z), radiation, atol=0, rtol=1e-6)
+
+    background = get_background(0.12)
+    expected = - background.a_eq / ((background.Omega0_b + background.Omega0_cdm) * background.h**2)
+    assert np.allclose(jax.grad(lambda omega_cdm: get_background(omega_cdm).a_eq)(0.12), expected, atol=0, rtol=1e-5)
+
+
 list_params = [{}, {'sigma8': 1., 'non_linear': 'mead'}, {'logA': 3., 'non_linear': 'mead'},
                {'A_s': 2e-9, 'alpha_s': -0.2}, {'lensing': True},
                {'m_ncdm': 0.1, 'neutrino_hierarchy': 'normal'}, {'Omega_k': 0.1},
@@ -187,6 +206,12 @@ def test_background(params, seed=42):
 
         for name in ['H0', 'h', 'N_ur', 'N_ncdm', 'm_ncdm', 'm_ncdm_tot', 'N_eff', 'w0_fld', 'wa_fld', 'cs2_fld', 'K']:
             assert np.allclose(getattr(ba, name), cosmo[name], atol=1e-9, rtol=1e-8 if name not in ['N_eff'] else 1e-4)
+
+        radiation_over_photons = 1. + 7. / 8. * (4. / 11.)**(4. / 3.) * cosmo['N_eff']
+        assert np.allclose(ba.a_eq, cosmo['Omega_g'] * radiation_over_photons / (cosmo['Omega_b'] + cosmo['Omega_cdm']), atol=0, rtol=1e-5)
+        if engine == 'camb':
+            cosmo.get_thermodynamics()
+            assert np.allclose(1. / ba.a_eq - 1., cosmo.engine.th.get_derived_params()['zeq'], atol=0, rtol=1e-6)
 
     ba_class = Background(cosmo, engine='class')
     ba = cosmo.get_background(engine='camb')

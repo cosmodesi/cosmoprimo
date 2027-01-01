@@ -2431,6 +2431,27 @@ class BaseBackground(BaseSection):
         """
         return self.rho_cdm(z) + self.rho_b(z) + self.rho_ncdm_tot(z) - 3. * self.p_ncdm_tot(z)
 
+    @property
+    def a_eq(self):
+        r"""
+        Scale factor at matter-radiation equality, :math:`\rho_{b} + \rho_{cdm} = \rho_{r}`, with all neutrinos counted as massless in :math:`\rho_{r}`.
+
+        This is the convention of CAMB's ``zeq``. CLASS's ``z_eq`` splits massive neutrinos between matter and radiation instead:
+        ``a_eq`` is then lower by 0.03% for a neutrino mass of 0.06 eV, but by 2.4% for 0.6 eV.
+
+        Returns
+        -------
+        a_eq : float
+            Scale factor at matter-radiation equality, unitless.
+        """
+        radiation_over_photons = 1. + 7. / 8. * (4. / 11.)**(4. / 3.) * self.N_eff
+        a_eq = 3e-4
+        # Fixed point: the first step is exact if cold dark matter dilutes as a^-3, the next ones are for dark matter that interacts or decays.
+        for _ in range(5):
+            z = 1. / a_eq - 1.
+            a_eq = a_eq * radiation_over_photons * self.rho_g(z) / (self.rho_b(z) + self.rho_cdm(z))
+        return a_eq
+
     @utils.flatarray()
     def rho_k(self, z):
         r"""

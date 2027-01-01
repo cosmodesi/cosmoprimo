@@ -5,7 +5,7 @@ import warnings
 import numpy as np
 from pyclass import base
 
-from .cosmology import BaseEngine, CosmologyInputError, CosmologyComputationError
+from .cosmology import BaseBackground, BaseEngine, CosmologyInputError, CosmologyComputationError
 from .interpolator import PowerSpectrumInterpolator1D, PowerSpectrumInterpolator2D
 
 
@@ -130,6 +130,8 @@ class BaseClassBackground(object):
 
     def __init__(self, engine):
         super(BaseClassBackground, self).__init__(engine.classy)
+
+    a_eq = BaseBackground.a_eq
 
 
 class BaseClassThermodynamics(object):
