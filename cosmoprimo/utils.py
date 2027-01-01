@@ -247,7 +247,7 @@ class LeastSquareSolver(BaseClass):
         jnp = numpy_jax(delta, self.gradient_precision)
         self.delta = delta = jnp.atleast_1d(delta)
         if constraint is not None:
-            delta = jnp.concatenate([self.delta, jnp.atleast_1d(constraint)], axis=-1)
+            delta = jnp.concatenate([self.delta, jnp.atleast_1d(jnp.asarray(constraint))], axis=-1)
         if hasattr(self, 'projector'):
             params = delta.dot(self.projector)
         else:
